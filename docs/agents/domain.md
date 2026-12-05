@@ -36,10 +36,10 @@ If your output contradicts an existing ADR, surface it explicitly rather than si
 
 ## Link style inside `docs/`
 
-`docs/agents/` is excluded from the MkDocs build (`exclude_docs` in `mkdocs.yml`), so these files may
+`docs/agents/` is excluded from the Zensical build (`exclude_docs` in `mkdocs.yml`), so these files may
 link to repo paths outside `docs/` freely — nothing validates or publishes them.
 
-Files inside the **built** `docs/` tree are different. `just docs-build` runs `mkdocs --strict`, and
+Files inside the **built** `docs/` tree are different. `just docs-build` runs `zensical build --strict`, and
 the same files are read on GitHub. Two rules keep a link working in both renderings:
 
 - **Between files inside `docs/`, use a plain relative `.md` link.** MkDocs rewrites it to a site

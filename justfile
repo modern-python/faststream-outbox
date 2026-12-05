@@ -81,8 +81,8 @@ bench-extend *args: down && down
 
 # Serve docs at http://127.0.0.1:8000 with hot-reload on save.
 docs-serve:
-    uvx --with-requirements docs/requirements.txt mkdocs serve
+    uvx --from zensical==0.1.5 zensical serve
 
 # One-shot strict build; fails on broken links or orphaned pages.
 docs-build:
-    uvx --with-requirements docs/requirements.txt mkdocs build --strict
+    uvx --from zensical==0.1.5 zensical build --strict

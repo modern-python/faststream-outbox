@@ -18,7 +18,11 @@ jobs:
       - run: just install lint-ci
       - run: just adr-check
 
+  docs-validation:
+    uses: modern-python/.github/.github/workflows/validate-docs.yml@main
+
   docs:
+    needs: docs-validation
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
