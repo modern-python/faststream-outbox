@@ -3,13 +3,14 @@
 This page defines the compatibility contract for faststream-outbox 1.x. The
 listed imports and the behavior documented in the linked guides are the
 supported surface. Changes that break that contract require a new major
-version. Deprecations announced before 1.0 are listed separately below.
+version.
 
 ## Supported imports
 
 | Import path | Supported surface |
 | --- | --- |
 | `faststream_outbox` | `OutboxBroker`, `OutboxRouter`, `OutboxPublisher`, `OutboxMessage`, `OutboxResponse`, `TimerConflict`, `TestOutboxBroker`, `make_outbox_table`, `make_dlq_table`, `outbox_autovacuum_ddl`, `RetryStrategyProto`, `NoRetry`, `ConstantRetry`, `LinearRetry`, `ExponentialRetry`, `MetricsRecorder` |
+| `faststream_outbox.router` | `OutboxRoute` for declarative registration with `OutboxRouter(handlers=...)` |
 | `faststream_outbox.annotations` | `ContextRepo`, `Logger`, `NoCast` and the `OutboxBroker`, `OutboxMessage`, `OutboxProducer` and `OutboxClient` handler injection aliases |
 | `faststream_outbox.fastapi` | FastAPI `OutboxRouter`, `Context`, `ContextRepo`, `Logger` and the four FastAPI handler injection aliases |
 | `faststream_outbox.metrics.prometheus` and `faststream_outbox.metrics.opentelemetry` | `PrometheusRecorder` and `OpenTelemetryRecorder`, respectively |
@@ -49,10 +50,3 @@ contract. Use the broker or scoped publisher for application writes and
   through the 0.7 series, and PostgreSQL 13 or later. CI covers PostgreSQL 13
   and 17. See [installation](../introduction/installation.md) for drivers,
   optional extras and free-threaded Python support.
-
-## Deprecated before 1.0
-
-`faststream_outbox.router.OutboxRoute` and the `handlers` constructor argument
-on the broker-level `OutboxRouter` are deprecated. See
-[upgrading to faststream-outbox 1.x](../migration/to-1.x.md#delayed-route-registration)
-for the direct registration form.

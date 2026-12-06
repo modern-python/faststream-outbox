@@ -51,8 +51,40 @@ broker.include_router(router)
 app = FastStream(broker)
 ```
 
-For `OutboxRoute` or `OutboxRouter(handlers=...)`, see
-[upgrading to faststream-outbox 1.x](../migration/to-1.x.md#delayed-route-registration).
+## Registering existing handlers
+
+Use either direct registration or a declarative route list when handlers are
+defined in another module.
+
+### Direct registration
+
+```python
+from faststream_outbox import OutboxRouter
+
+from myapp.handlers import handle_order
+
+router = OutboxRouter()
+router.subscriber("orders", max_workers=4)(handle_order)
+```
+
+This uses the same `subscriber()` method as the decorator form above.
+
+### Declarative route list
+
+```python
+from faststream_outbox import OutboxRouter
+from faststream_outbox.router import OutboxRoute
+
+from myapp.handlers import handle_order
+
+router = OutboxRouter(
+    handlers=[OutboxRoute(handle_order, "orders", max_workers=4)],
+)
+```
+
+Both forms accept the same [subscriber options](subscriber.md), including
+dependencies, parser, decoder, and AsyncAPI metadata. Register your handlers
+before calling `broker.include_router(router)`.
 
 ## Gotcha: walking every subscriber
 

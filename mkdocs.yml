@@ -37,8 +37,6 @@ nav:
       - Router: usage/router.md
       - Dead-letter queue: usage/dlq.md
       - Observability: usage/observability.md
-  - Migration:
-      - Upgrading to 1.x: migration/to-1.x.md
   - Operations:
       - Production checklist: operations/checklist.md
       - Troubleshooting: operations/troubleshooting.md

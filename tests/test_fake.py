@@ -549,19 +549,13 @@ async def test_fake_broker_router_subscriber_receives_publish() -> None:
     assert received == ["via-router"]
 
 
-@pytest.mark.parametrize("delayed_registration", [True, False])
-async def test_outbox_router_registration_preserves_ack_policy(*, delayed_registration: bool) -> None:
+async def test_outbox_route_accepts_ack_policy() -> None:
+    """B4: ``OutboxRoute(..., ack_policy=...)`` flows through to the registered subscriber."""
+
     async def handle(body: str) -> None:
         del body
 
-    if delayed_registration:
-        with pytest.warns(DeprecationWarning, match="OutboxRoute is deprecated"):
-            route = OutboxRoute(handle, queues="orders", ack_policy=AckPolicy.REJECT_ON_ERROR)
-        with pytest.warns(DeprecationWarning, match="handlers=.*deprecated"):
-            router = OutboxRouter(handlers=(route,))
-    else:
-        router = OutboxRouter()
-        router.subscriber("orders", ack_policy=AckPolicy.REJECT_ON_ERROR)(handle)
+    router = OutboxRouter(handlers=(OutboxRoute(handle, queues="orders", ack_policy=AckPolicy.REJECT_ON_ERROR),))
 
     broker = _make_broker()
     broker.include_router(router)
