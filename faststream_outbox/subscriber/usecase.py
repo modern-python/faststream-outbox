@@ -1,18 +1,7 @@
 """Outbox subscriber — the consume loop that backs ``@broker.subscriber("queue")``.
 
-Two async tasks run per subscriber:
-
-* ``_fetch_loop`` claims available rows from Postgres and pushes them onto an
-  in-process queue. A row is available iff its lease is unset *or* expired
-  (``acquired_at < now() - lease_ttl_seconds``); the fetch CTE reclaims both cases
-  in one round-trip. Adaptive idle backoff with jitter when the queue is empty —
-  but the sleep is short-circuited by ``LISTEN/NOTIFY`` when the asyncpg driver
-  is in use, dropping idle dispatch latency from up to ``max_fetch_interval`` to
-  ~10ms. Polling stays as the fallback if ``LISTEN`` setup fails.
-* ``_worker_loop`` (one per ``max_workers``) pulls rows, dispatches via
-  ``consume()``, and writes the terminal state back through the client. Every
-  terminal write is filtered by ``acquired_token`` so a row whose lease was
-  reclaimed by a newer fetch doesn't get clobbered by the stale handler.
+The broker schedules claims. Each subscriber queues claimed rows locally and runs
+one worker loop per configured worker. Terminal writes check the lease token.
 
 Fetch and terminal writes borrow connections from the engine for each operation.
 """
@@ -180,14 +169,15 @@ class OutboxSubscriber(TasksMixin, SubscriberUsecase[OutboxInnerMessage]):
         )
         # Held for a whole claim (fetch plus enqueue), so stop() can wait out one that is running.
         self._claim_lock = asyncio.Lock()
+        self._claim_result: asyncio.Future[int] | None = None
         self._stop_task: asyncio.Task[None] | None = None
         # Frozen set of served queues for the O(1) NOTIFY-payload filter (P14); the
         # queue list is fixed per subscriber, so caching it here clarifies intent.
         self._served_queues: frozenset[str] = frozenset(config.queues)
-        # Wakes _fetch_loop: set by the LISTEN callback and by workers once `_refill_at` slots are free.
-        self._notify_event: asyncio.Event = asyncio.Event()
+        self._notify_event = asyncio.Event()
+        self._fetch_wakeup: Callable[[], None] | None = None
         self._refill_at: int = max(1, config.fetch_batch_size // 2)
-        # Set by stop() to halt _fetch_inner before tasks are cancelled. Distinct
+        # Set by stop() to halt claims before tasks are cancelled. Distinct
         # from self.running: running must stay True during drain so FastStream's
         # SubscriberUsecase.consume() doesn't early-exit on rows already in _inflight.
         self._stopping: bool = False
@@ -239,17 +229,13 @@ class OutboxSubscriber(TasksMixin, SubscriberUsecase[OutboxInnerMessage]):
     @override
     async def start(self) -> None:
         await super().start()
-        # Clear the drain flag so a stop()->start() cycle fetches again. Without
-        # this, _stopping stays True from the previous drain and the fetch loop's
-        # reconnect predicate exits immediately while ping() still reports healthy
-        # — the subscriber hot-spins connect/close and consumes nothing (B2).
         self._stopping = False
+        self._wake_fetch()
         self._post_start()
         if not self.calls:
             return
         for _ in range(self._config.max_workers):
             self.add_task(self._worker_loop)
-        self.add_task(self._fetch_loop)
 
     @override
     async def stop(self) -> None:
@@ -263,7 +249,7 @@ class OutboxSubscriber(TasksMixin, SubscriberUsecase[OutboxInnerMessage]):
         #
         # Why two flags: flipping running=False first would defeat drain via
         # SubscriberUsecase.consume()'s early-exit (queued rows would skip the
-        # handler). Halt fetch with _stopping, kick idle sleep with _notify_event,
+        # handler). Halt fetch with _stopping, wake the fetch scheduler,
         # drain _inflight within graceful budget, then flip running and cancel
         # any stragglers.
         #
@@ -271,7 +257,7 @@ class OutboxSubscriber(TasksMixin, SubscriberUsecase[OutboxInnerMessage]):
         #   TasksMixin.stop -> faststream/_internal/endpoint/subscriber/mixins.py
         #   SubscriberUsecase.stop -> faststream/_internal/endpoint/subscriber/usecase.py
         self._stopping = True
-        self._notify_event.set()
+        self._wake_fetch()
         # graceful_timeout=None stays "unbounded" for ping(), but the drain must be
         # strict-bound or one wedged handler hangs stop() forever — clamp None to a
         # finite fallback so move_on_after always has a real deadline (audit 2026-06-14).
@@ -296,7 +282,9 @@ class OutboxSubscriber(TasksMixin, SubscriberUsecase[OutboxInnerMessage]):
             )
             self._emit_metric("drain_timeout", {**self._base_tags(queue), "drain_timeout_seconds": drain_timeout})
         self.running = False
-        tasks = list(self.tasks)
+        tasks: list[asyncio.Future[typing.Any]] = list(self.tasks)
+        if self._claim_result is not None:
+            tasks.append(self._claim_result)
         for task in tasks:
             if not task.done():
                 task.cancel()
@@ -322,58 +310,42 @@ class OutboxSubscriber(TasksMixin, SubscriberUsecase[OutboxInnerMessage]):
 
     def _wake_for_notification(self, queue: str | None) -> None:
         if self.running and (queue is None or queue in self._served_queues):
-            self._notify_event.set()
+            self._wake_fetch()
 
-    async def _fetch_loop(self) -> None:
-        await self._run_with_reconnect(name="fetch", inner=self._fetch_inner, halt_on_drain=True)
+    def _wake_fetch(self) -> None:
+        self._notify_event.set()
+        if self._fetch_wakeup is not None:
+            self._fetch_wakeup()
 
-    async def _fetch_inner(self) -> None:
-        """Claim batches with adaptive polling and notification wake-ups."""
-        base = self._config.min_fetch_interval
-        max_idle = self._config.max_fetch_interval
-        idle_count = 0
-        while self.running and not self._stopping:
-            free = self._inflight.maxsize - self._inflight.qsize()
-            if free < self._refill_at:
-                await self._wait_for_notify_or_timeout(base)
-                continue
-            # A NOTIFY that lands after this clear is served by this fetch or wakes the next wait.
-            self._notify_event.clear()
-            async with self._claim_lock:
-                if self._stopping:
-                    return
-                async with self._operation_connection() as fetch_conn:
-                    rows = await self._bounded(
+    @property
+    def _can_claim(self) -> bool:
+        return self.running and not self._stopping and self._outer_config.client is not None
+
+    @property
+    def _free_slots(self) -> int:
+        return self._inflight.maxsize - self._inflight.qsize()
+
+    async def _claim_once(self) -> int:
+        async with self._claim_lock:
+            if not self._can_claim:
+                return 0
+            async with self._operation_connection() as fetch_conn:
+                rows = await self._bounded(
+                    fetch_conn,
+                    self._client.fetch(
                         fetch_conn,
-                        self._client.fetch(
-                            fetch_conn,
-                            self._queues,
-                            limit=free,
-                            lease_ttl_seconds=self._config.lease_ttl_seconds,
-                        ),
-                    )
-                for row in rows:
-                    self._inflight.put_nowait(row)
-            # Emit a fetched event per tick (count=0 on idle), tagged by the first
-            # configured queue. Subscribers may listen to multiple queues; for the
-            # tag we surface the primary one rather than fan out a tag-per-queue
-            # batch — adapters that want a per-queue breakdown can use the
-            # ``queue`` tag from row-level events instead.
-            self._emit_metric(
-                "fetched",
-                {**self._fetch_tags, "count": len(rows)},
-            )
-            if rows:
-                idle_count = 0
-            else:
-                idle_count = min(idle_count + 1, _BACKOFF_EXP_CAP)
-                await self._wait_for_notify_or_timeout(_compute_backoff(idle_count, max_idle, base=base))
+                        self._queues,
+                        limit=self._free_slots,
+                        lease_ttl_seconds=self._config.lease_ttl_seconds,
+                    ),
+                )
+            return self._enqueue_claimed(rows)
 
-    async def _wait_for_notify_or_timeout(self, timeout: float) -> None:  # noqa: ASYNC109
-        """Sleep up to *timeout* seconds, but wake immediately on a NOTIFY."""
-        with suppress(TimeoutError):
-            await asyncio.wait_for(self._notify_event.wait(), timeout=timeout)
-        self._notify_event.clear()
+    def _enqueue_claimed(self, rows: list[OutboxInnerMessage]) -> int:
+        for row in rows:
+            self._inflight.put_nowait(row)
+        self._emit_metric("fetched", {**self._fetch_tags, "count": len(rows)})
+        return len(rows)
 
     async def _bounded(self, conn: "AsyncConnection | None", statement: Awaitable[_T]) -> _T:
         """Cap a fetch/terminal write at ``query_timeout`` so a silently dropped socket raises.
@@ -415,11 +387,10 @@ class OutboxSubscriber(TasksMixin, SubscriberUsecase[OutboxInnerMessage]):
         *,
         name: str,
         inner: Callable[[], Awaitable[None]],
-        halt_on_drain: bool = False,
     ) -> None:
-        """Restart a failed fetch or worker loop with exponential backoff."""
+        """Restart a failed worker loop with exponential backoff."""
         error_attempt = 0
-        while self.running and not (halt_on_drain and self._stopping):
+        while self.running:
             if self._outer_config.client is None:
                 return
             started = time.monotonic()
@@ -456,8 +427,8 @@ class OutboxSubscriber(TasksMixin, SubscriberUsecase[OutboxInnerMessage]):
                         row = await self._inflight.get()
                 else:
                     row = await self._inflight.get()
-                if self._inflight.maxsize - self._inflight.qsize() >= self._refill_at:
-                    self._notify_event.set()
+                if self._free_slots >= self._refill_at:
+                    self._wake_fetch()
                 buffered = False
                 try:
                     buffered = await self.dispatch_one(row, writer_conn=writer_conn, buffer=buffer)

@@ -8,7 +8,7 @@ finds the matching subscriber and awaits its consume pipeline before returning, 
 same model as ``TestKafkaBroker`` / ``TestRabbitBroker``. Timers fire immediately in
 sync mode — ``activate_in`` / ``activate_at`` are recorded on the fake row but not
 honored. Pass ``run_loops=True`` to restore the loop-driven behavior — the real
-``_fetch_loop`` / ``_worker_loop`` run against the in-memory client; required for
+fetch scheduler and worker loops run against the in-memory client; required for
 tests that exercise retry rescheduling, lease expiry, fetch-loop error recovery,
 or scheduled delivery actually waiting. ``feed()`` simulates a row insert.
 """
@@ -36,6 +36,7 @@ from faststream_outbox.schema import _DLQ_INJECTED_COLUMNS, _DLQ_PROJECTION
 
 if typing.TYPE_CHECKING:
     from collections.abc import Generator, Sequence
+    from types import TracebackType
 
     from faststream._internal.producer import ProducerProto
 
@@ -467,9 +468,7 @@ def _notify_subscriber(broker: OutboxBroker, queue: str) -> None:
     Only meaningful in loop mode; callers gate on ``run_loops``. Lets loop-mode tests rely
     on prompt wakeup instead of a tight ``min_fetch_interval`` poll.
     """
-    subscriber = _find_subscriber_for_queue(broker, queue)
-    if subscriber is not None:
-        subscriber._notify_event.set()  # noqa: SLF001
+    broker._wake_subscribers(queue)  # noqa: SLF001
 
 
 class _DispatchingProducer:
@@ -517,7 +516,7 @@ class TestOutboxBroker(TestBroker[OutboxBroker, OutboxBroker], broker=OutboxBrok
     sync mode — sync dispatch ignores ``next_attempt_at``. The future-dated gate only applies
     in loop mode (``run_loops=True``), where the fetch loop honors ``next_attempt_at``.
 
-    Pass ``run_loops=True`` to spin up the real ``_fetch_loop`` / ``_worker_loop`` against
+    Pass ``run_loops=True`` to spin up the real fetch scheduler and worker loops against
     the in-memory client. Required for tests that exercise loop-driven behavior:
     retry rescheduling, lease expiry reclaim, scheduled-delivery waiting, or fetch-loop
     error recovery.
@@ -631,7 +630,17 @@ class TestOutboxBroker(TestBroker[OutboxBroker, OutboxBroker], broker=OutboxBrok
                 continue
             for _ in range(sub._config.max_workers):  # noqa: SLF001
                 sub.add_task(sub._worker_loop)  # noqa: SLF001
-            sub.add_task(sub._fetch_loop)  # noqa: SLF001
+        broker._start_fetch_scheduler()  # noqa: SLF001
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None = None,
+        exc_val: BaseException | None = None,
+        exc_tb: "TracebackType | None" = None,
+    ) -> None:
+        if self.run_loops and self._loops_spawned:
+            await self._outbox_broker._fetch_scheduler.stop()  # noqa: SLF001
+        await super().__aexit__(exc_type, exc_val, exc_tb)
 
     def _fake_close(self, broker: OutboxBroker, *args: typing.Any, **kwargs: typing.Any) -> None:
         # Upstream's _fake_close only flips ``sub.running = False``; in loop mode the

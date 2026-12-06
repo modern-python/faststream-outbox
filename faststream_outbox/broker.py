@@ -29,6 +29,7 @@ from faststream.specification.schema import BrokerSpec
 from faststream.specification.schema.extra import Tag, TagDict
 from typing_extensions import override
 
+from faststream_outbox._fetch_scheduler import FetchScheduler
 from faststream_outbox._listener import run_listener
 from faststream_outbox._session import SessionOrConnection, require_session_or_connection
 from faststream_outbox.client import AbstractOutboxClient, OutboxClient
@@ -203,6 +204,7 @@ class OutboxBroker(
         # repeated start() calls (e.g. the test harness calls start() twice) each
         # only emit the warning once.
         self._warned_foreign_config_ids: set[int] = set()
+        self._fetch_scheduler = FetchScheduler()
         self._listener_task: asyncio.Task[None] | None = None
 
     @property
@@ -235,6 +237,7 @@ class OutboxBroker(
     async def start(self) -> None:
         await self.connect()
         await super().start()
+        self._start_fetch_scheduler()
         self._warn_on_unstarted_foreign_publishers()
         self._warn_on_duplicate_queues()
         await self._start_queue_lag()
@@ -249,6 +252,9 @@ class OutboxBroker(
             self._listener_task = asyncio.create_task(
                 run_listener(engine, f"outbox_{self._outbox_table.name}", self._wake_subscribers)
             )
+
+    def _start_fetch_scheduler(self) -> None:
+        self._fetch_scheduler.start(sub for sub in self.subscribers if isinstance(sub, OutboxSubscriber) and sub.calls)
 
     def _wake_subscribers(self, queue: str | None) -> None:
         for sub in self.subscribers:
@@ -361,6 +367,8 @@ class OutboxBroker(
         # otherwise an external cancellation of stop() during the gather leaves
         # running=True over already-stopped subscribers (ping() would lie).
         self.running = False
+        scheduler, self._fetch_scheduler = self._fetch_scheduler, FetchScheduler()
+        scheduler.pause()
         listener, self._listener_task = self._listener_task, None
         if listener is not None:
             listener.cancel()
@@ -373,6 +381,7 @@ class OutboxBroker(
                 return_exceptions=True,
             )
         finally:
+            await scheduler.stop()
             if listener is not None:
                 await asyncio.gather(listener, return_exceptions=True)
         for sub, result in zip(subs, results, strict=True):
@@ -419,7 +428,7 @@ class OutboxBroker(
                 for task in outbox_sub.tasks:
                     if task.done():
                         return False
-            return True
+            return self._fetch_scheduler.is_alive()
         # Only reached when the timeout scope cancelled the probe.
         return False
 
