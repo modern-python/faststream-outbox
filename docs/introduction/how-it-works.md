@@ -61,13 +61,18 @@ Repeated publishes to the same queue within one transaction emit a single
 `pg_notify` (Postgres coalesces identical notifications at delivery anyway), so a
 bulk publish costs one NOTIFY, not one per row.
 
-## Subscriber: two async loops
+## Subscriber fetch and worker loops
 
-Per subscriber, two loops run concurrently:
+The broker runs one fetch scheduler and each subscriber runs its own workers.
+The scheduler can claim for several ready subscribers in one statement when
+their queue sets are disjoint and their lease TTLs match. Each subscriber has
+its own row limit across its queues. Subscribers with overlapping queues use
+individual claims.
 
-The fetch loop borrows a pooled connection for each claim batch. The broker
-shares one dedicated asyncpg connection for `LISTEN outbox_<table>` and routes
-notifications to subscribers serving the payload queue. One statement claims rows:
+Each claim borrows a pooled connection and returns it before waiting for work.
+The broker shares one dedicated asyncpg connection for `LISTEN outbox_<table>`
+and routes notifications to subscribers serving the payload queue. The SQL
+below shows an individual claim.
 
 ```sql
 WITH queues AS (SELECT DISTINCT unnest(:queues) AS name),

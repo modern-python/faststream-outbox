@@ -2648,29 +2648,6 @@ async def test_subscriber_start_resets_stopping_flag() -> None:
     assert sub._stopping is False  # noqa: SLF001
 
 
-async def test_fetch_reconnect_loop_exits_on_drain_without_churning() -> None:
-    """B1: with _stopping set, the fetch reconnect loop must exit, not re-open connections in a tight spin."""
-    fake = FakeOutboxClient()
-    broker, test_broker = _make_broker_for_dispatch(fake)
-    inner = AsyncMock()
-
-    async with test_broker:
-        sub = next(iter(broker._subscribers))  # noqa: SLF001
-        sub.running = True
-        sub._stopping = True  # noqa: SLF001
-        # Without the halt_on_drain guard this loop re-opens resources forever and
-        # asyncio.wait_for would time out.
-        await asyncio.wait_for(
-            sub._run_with_reconnect(  # noqa: SLF001
-                name="fetch",
-                inner=inner,
-                halt_on_drain=True,
-            ),
-            timeout=1.0,
-        )
-    inner.assert_not_awaited()
-
-
 async def test_run_with_reconnect_resets_backoff_after_sustained_uptime(monkeypatch: pytest.MonkeyPatch) -> None:
     """B3: error_attempt resets when the connection was healthy longer than the reset threshold."""
     fake = FakeOutboxClient()
@@ -2771,11 +2748,10 @@ async def test_outbox_client_mark_pending_with_lease_uses_caller_conn() -> None:
     engine.begin.assert_not_called()
 
 
-async def test_fetch_inner_does_not_claim_during_drain() -> None:
-    """T4: with _stopping set, _fetch_inner must claim NO rows (the drain "no new claims" invariant).
+async def test_claim_once_does_not_claim_during_drain() -> None:
+    """T4: with _stopping set, _claim_once must claim NO rows (the drain "no new claims" invariant).
 
-    Goes through the real loop guard. Changing it to ``while self.running:`` (dropping
-    the ``_stopping`` conjunct) would keep claiming rows during drain — here the fetch
+    Dropping the ``_stopping`` check would claim a row during drain. The fetch
     spy must never be awaited.
     """
     fake = FakeOutboxClient()
@@ -2798,7 +2774,7 @@ async def test_fetch_inner_does_not_claim_during_drain() -> None:
         fetch_mock = AsyncMock(side_effect=_spy_fetch)
         with patch.object(fake, "fetch", new=fetch_mock):
             await asyncio.wait_for(
-                sub._fetch_inner(),  # noqa: SLF001
+                sub._claim_once(),  # noqa: SLF001
                 timeout=2.0,
             )
 
@@ -3229,7 +3205,7 @@ async def test_metrics_fetched_emits_with_count() -> None:
         return await FakeOutboxClient.fetch(fake, None, ["orders"], limit=3, lease_ttl_seconds=60.0)
 
     with patch.object(fake, "fetch", new=_stop_after):
-        await sub._fetch_inner()  # noqa: SLF001
+        await sub._claim_once()  # noqa: SLF001
 
     fetched = [t for e, t in events if e == "fetched"]
     assert len(fetched) == 1
@@ -3250,7 +3226,7 @@ async def test_metrics_fetched_emits_count_zero_on_idle() -> None:
         return []
 
     with patch.object(fake, "fetch", new=_empty_then_stop):
-        await sub._fetch_inner()  # noqa: SLF001
+        await sub._claim_once()  # noqa: SLF001
 
     fetched = [t for e, t in events if e == "fetched"]
     assert len(fetched) == 1

@@ -38,7 +38,7 @@ expired-lease reclaim.
 _Avoid_: fetch (that is the loop and the client method), dequeue
 
 **Fetch loop**:
-The single per-subscriber task that claims batches and wakes on broker notifications.
+The broker-wide task that schedules subscriber claims and wakes on notifications or freed worker capacity.
 _Avoid_: poller, reader
 
 **Worker loop**:

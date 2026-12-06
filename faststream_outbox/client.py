@@ -59,7 +59,7 @@ from faststream_outbox.schema import (
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
-    from sqlalchemy import CTE, ColumnElement, Insert, Table, Update
+    from sqlalchemy import CTE, ColumnElement, Insert, Subquery, Table, Update
     from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 
@@ -214,40 +214,73 @@ def _build_fetch_stmt(outbox: "Table") -> "Update":
     ordered ``LIMIT n FOR UPDATE SKIP LOCKED`` scan, so Postgres stops after ``n`` unlocked rows instead of
     sorting the whole backlog. See ADR 0003 for why the query has this shape.
     """
-    t = outbox
     limit = bindparam("limit", type_=Integer())
-    lease_cutoff = func.now() - _seconds("lease_ttl")
     queue_array = ARRAY(String)
     queue_name = func.unnest(cast(bindparam("queues", type_=queue_array), queue_array)).label("name")
     queues = select(queue_name).distinct().cte("queues")
+    candidates = _claim_candidates(outbox, queues, limit)
+    ready = select(candidates.c.id).order_by(candidates.c.next_attempt_at, candidates.c.id).limit(limit)
+    return _claim_update(outbox, ready.cte("ready"))
+
+
+def _build_group_fetch_stmt(outbox: "Table") -> "Update":
+    """Scan each queue with its owner's limit, then apply that limit across the owner's queues."""
+    arrays = (("names", ARRAY(String)), ("owners", ARRAY(Integer)), ("limits", ARRAY(Integer)))
+    requests = (
+        func.unnest(*(cast(bindparam(name, type_=kind), kind) for name, kind in arrays))
+        .table_valued("name", "owner", "batch_limit")
+        .render_derived(name="requests")
+    )
+    queues = select(requests.c.name, requests.c.owner, requests.c.batch_limit).cte("claim_queues")
+    candidates = _claim_candidates(outbox, queues, queues.c.batch_limit, queues.c.owner, queues.c.batch_limit)
+    subscriber_rank = func.row_number().over(
+        partition_by=candidates.c.owner,
+        order_by=(candidates.c.next_attempt_at, candidates.c.id),
+    )
+    ranked = select(candidates.c.id, candidates.c.batch_limit, subscriber_rank.label("rank")).subquery("ranked")
+    ready = select(ranked.c.id).where(ranked.c.rank <= ranked.c.batch_limit).cte("ready")
+    return _claim_update(outbox, ready)
+
+
+def _claim_candidates(
+    outbox: "Table",
+    queues: "CTE",
+    limit: "ColumnElement[int]",
+    *group_columns: "ColumnElement[typing.Any]",
+) -> "Subquery":
+    lease_cutoff = func.now() - _seconds("lease_ttl")
 
     def branch(name: str, *lease_state: "ColumnElement[bool]") -> "CTE":
         per_queue = (
-            select(t.c.id, t.c.next_attempt_at)
-            .where(t.c.queue == queues.c.name, t.c.next_attempt_at <= func.now(), *lease_state)
-            .order_by(t.c.next_attempt_at, t.c.id)
+            select(outbox.c.id, outbox.c.next_attempt_at)
+            .where(outbox.c.queue == queues.c.name, outbox.c.next_attempt_at <= func.now(), *lease_state)
+            .order_by(outbox.c.next_attempt_at, outbox.c.id)
             .limit(limit)
             .with_for_update(skip_locked=True)
             .lateral(f"{name}_rows")
         )
-        return select(per_queue.c.id, per_queue.c.next_attempt_at).select_from(queues.join(per_queue, true())).cte(name)
+        return (
+            select(per_queue.c.id, per_queue.c.next_attempt_at, *group_columns)
+            .select_from(queues.join(per_queue, true()))
+            .cte(name)
+        )
 
-    unleased, expired_lease = _claimable_branches(t, lease_cutoff)
+    unleased, expired_lease = _claimable_branches(outbox, lease_cutoff)
     pending = branch("pending", *unleased)
     expired = branch("expired", *expired_lease)
-    candidates = union_all(
-        select(pending.c.id, pending.c.next_attempt_at), select(expired.c.id, expired.c.next_attempt_at)
-    ).subquery("candidates")
-    ready = select(candidates.c.id).order_by(candidates.c.next_attempt_at, candidates.c.id).limit(limit).cte("ready")
+    return union_all(select(*pending.c), select(*expired.c)).subquery("candidates")
+
+
+def _claim_update(outbox: "Table", ready: "CTE") -> "Update":
     return (
-        update(t)
-        .where(t.c.id.in_(select(ready.c.id)))
+        update(outbox)
+        .where(outbox.c.id.in_(select(ready.c.id)))
         .values(
             acquired_at=func.now(),
-            acquired_token=bindparam("token", type_=t.c.acquired_token.type),
-            deliveries_count=t.c.deliveries_count + 1,
+            acquired_token=bindparam("token", type_=outbox.c.acquired_token.type),
+            deliveries_count=outbox.c.deliveries_count + 1,
         )
-        .returning(*t.c)
+        .returning(*outbox.c)
     )
 
 
@@ -435,6 +468,7 @@ class OutboxClient(AbstractOutboxClient):
         self._table = outbox_table
         self._dlq_table = dlq_table
         self._fetch_stmt = _build_fetch_stmt(outbox_table)
+        self._group_fetch_stmt = _build_group_fetch_stmt(outbox_table)
         self._inserter = _OutboxInserter(outbox_table)
         self._dlq_cte = None if dlq_table is None else _build_dlq_cte(outbox_table, dlq_table)
 
@@ -509,9 +543,39 @@ class OutboxClient(AbstractOutboxClient):
             raise TypeError(msg)
         if not queues:
             return []
-        params = {"queues": list(queues), "limit": limit, "lease_ttl": lease_ttl_seconds, "token": uuid.uuid4()}
+        return await self._execute_claim(
+            conn, self._fetch_stmt, {"queues": list(queues), "limit": limit}, lease_ttl_seconds
+        )
+
+    async def _fetch_group(
+        self,
+        conn: "AsyncConnection",
+        requests: "Sequence[tuple[frozenset[str], int]]",
+        *,
+        lease_ttl_seconds: float,
+    ) -> list[OutboxInnerMessage]:
+        """Claim disjoint queue sets with a separate limit for each set."""
+        queue_names: list[str] = []
+        subscriber_indexes: list[int] = []
+        queue_limits: list[int] = []
+        for subscriber_index, (queues, limit) in enumerate(requests):
+            for queue in queues:
+                queue_names.append(queue)
+                subscriber_indexes.append(subscriber_index)
+                queue_limits.append(limit)
+        params = {"names": queue_names, "owners": subscriber_indexes, "limits": queue_limits}
+        return await self._execute_claim(conn, self._group_fetch_stmt, params, lease_ttl_seconds)
+
+    async def _execute_claim(
+        self,
+        conn: "AsyncConnection",
+        stmt: "Update",
+        params: "dict[str, typing.Any]",
+        lease_ttl_seconds: float,
+    ) -> list[OutboxInnerMessage]:
+        params.update(lease_ttl=lease_ttl_seconds, token=uuid.uuid4())
         async with conn.begin():
-            result = await conn.execute(self._fetch_stmt, params)
+            result = await conn.execute(stmt, params)
             rows = result.mappings().all()
         # UPDATE ... RETURNING has no ORDER BY, so the claimed rows come back in arbitrary order.
         return sorted((_row_to_message(dict(row)) for row in rows), key=lambda m: (m.next_attempt_at, m.id))

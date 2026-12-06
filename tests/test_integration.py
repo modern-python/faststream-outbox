@@ -15,7 +15,7 @@ import pytest
 from faststream import BaseMiddleware, Context, Depends
 from faststream.kafka import KafkaBroker, TestKafkaBroker
 from prometheus_client import CollectorRegistry
-from sqlalchemy import MetaData, Table, case, event, func, insert, literal, select, text
+from sqlalchemy import AsyncAdaptedQueuePool, MetaData, Table, case, event, func, insert, literal, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
 
@@ -1546,7 +1546,7 @@ async def test_fetch_unprocessed_reads_uncommitted_writes_in_same_session(pg_eng
 
 
 async def test_idle_subscribers_leave_pool_available(pg_engine: AsyncEngine, outbox_table: Table) -> None:
-    """Five idle subscribers leave room for readiness and application transactions.
+    """Nine idle subscribers leave room for readiness and application transactions.
 
     Keeping a checkout per fetch loop and worker exhausts the ten-slot pool.
     """
@@ -1575,7 +1575,7 @@ async def test_idle_subscribers_leave_pool_available(pg_engine: AsyncEngine, out
     try:
         recorder = Recorder(registry=registry, queue_lag_interval_seconds=0.1)
         broker = OutboxBroker(engine, outbox_table=outbox_table, metrics_recorder=recorder)
-        queues = [f"queue_{i}" for i in range(5)]
+        queues = [f"queue_{i}" for i in range(9)]
         for queue in queues:
             broker.subscriber(
                 queue,
@@ -1586,6 +1586,9 @@ async def test_idle_subscribers_leave_pool_available(pg_engine: AsyncEngine, out
 
         async with broker:
             await _wait_until(lambda: fetched == set(queues))
+            pool = engine.sync_engine.pool
+            assert isinstance(pool, AsyncAdaptedQueuePool)
+            await _wait_until(lambda: pool.checkedout() == 0, timeout=1)
             assert await broker.ping(timeout=1)
 
             def lag_timestamp() -> float:
@@ -1673,6 +1676,208 @@ async def test_terminal_flush_batches_limit_pool_checkouts(
     assert await _row_count(pg_engine, outbox_table) == 0
     assert len(deletes) == expected_deletes
     assert len(checkouts) < n_rows // 2, f"pool checkouts for {n_rows} rows: {len(checkouts)}"
+
+
+async def test_disjoint_subscribers_share_a_claim_with_independent_limits(pg_engine, outbox_table) -> None:
+    broker = OutboxBroker(pg_engine, outbox_table=outbox_table)
+    group_claims: list[int] = []
+    empty_claims = 0
+    handled: dict[str, list[str]] = {"orders": [], "audit": []}
+
+    @broker.subscriber(
+        ["orders", "priority"],
+        fetch_batch_size=16,
+        terminal_flush_batch_size=16,
+        min_fetch_interval=2.0,
+        max_fetch_interval=2.0,
+    )
+    async def order(body: str) -> None:
+        handled["orders"].append(body)
+
+    @broker.subscriber(
+        "audit", fetch_batch_size=8, terminal_flush_batch_size=8, min_fetch_interval=2.0, max_fetch_interval=2.0
+    )
+    async def audit(body: str) -> None:
+        handled["audit"].append(body)
+
+    seeded = [(queue, f"{queue}-{i:02}") for queue in ("orders", "priority", "audit") for i in range(16)]
+    async with pg_engine.begin() as conn:
+        for queue, body in seeded:
+            payload, headers = encode_payload(body)
+            await conn.execute(insert(outbox_table).values(queue=queue, payload=payload, headers=headers))
+
+    def observe(_conn, cursor, statement: str, _params, _context, _executemany) -> None:
+        nonlocal empty_claims
+        if statement.startswith("WITH claim_queues AS"):
+            group_claims.append(cursor.rowcount)
+        if statement.startswith(("WITH queues AS", "WITH claim_queues AS")) and cursor.rowcount == 0:
+            empty_claims += 1
+
+    event.listen(pg_engine.sync_engine, "after_cursor_execute", observe)
+    try:
+        async with broker:
+            await _wait_until(lambda: sum(map(len, handled.values())) == len(seeded))
+            await _wait_until(lambda: empty_claims > 0)
+            pool = pg_engine.sync_engine.pool
+            assert isinstance(pool, AsyncAdaptedQueuePool)
+            await _wait_until(lambda: pool.checkedout() == 0)
+            for _ in range(10):
+                await asyncio.sleep(0.01)
+                assert pool.checkedout() == 0
+    finally:
+        event.remove(pg_engine.sync_engine, "after_cursor_execute", observe)
+
+    assert group_claims[0] == 24
+    assert handled["orders"] == [body for queue, body in seeded if queue in {"orders", "priority"}]
+    assert handled["audit"] == [body for queue, body in seeded if queue == "audit"]
+    assert await _row_count(pg_engine, outbox_table) == 0
+
+
+@pytest.mark.parametrize(
+    ("queues", "lease_ttl"),
+    [
+        (["orders", "audit"], 60.0),
+        (["audit"], 90.0),
+    ],
+    ids=["overlapping", "different-ttl"],
+)
+async def test_incompatible_subscribers_claim_independently(pg_engine, outbox_table, queues, lease_ttl) -> None:
+    broker = OutboxBroker(pg_engine, outbox_table=outbox_table)
+    completed = asyncio.Event()
+    fetched: set[str] = set()
+
+    async def handle(body: str) -> None:
+        fetched.add(body)
+        if len(fetched) == 2:
+            completed.set()
+
+    broker.subscriber("orders")(handle)
+    broker.subscriber(queues, lease_ttl_seconds=lease_ttl)(handle)
+
+    async with pg_engine.begin() as conn:
+        for queue in ("orders", "audit"):
+            payload, headers = encode_payload(queue)
+            await conn.execute(insert(outbox_table).values(queue=queue, payload=payload, headers=headers))
+
+    grouped = 0
+
+    def observe(_conn, _cursor, statement: str, _params, _context, _executemany) -> None:
+        nonlocal grouped
+        grouped += statement.startswith("WITH claim_queues AS")
+
+    event.listen(pg_engine.sync_engine, "before_cursor_execute", observe)
+    try:
+        async with broker:
+            await asyncio.wait_for(completed.wait(), timeout=5.0)
+    finally:
+        event.remove(pg_engine.sync_engine, "before_cursor_execute", observe)
+    assert grouped == 0
+    assert fetched == {"orders", "audit"}
+
+
+async def test_failed_group_claim_retries_independently(pg_engine, outbox_table, monkeypatch) -> None:
+    broker = OutboxBroker(pg_engine, outbox_table=outbox_table)
+    handled: list[str] = []
+    grouped_attempts = 0
+
+    async def fail_group(*_args, **_kwargs):
+        nonlocal grouped_attempts
+        grouped_attempts += 1
+        msg = "claim failed"
+        raise RuntimeError(msg)
+
+    async def handle(body: str) -> None:
+        handled.append(body)
+
+    for queue in ("orders", "audit"):
+        broker.subscriber(queue)(handle)
+    async with pg_engine.begin() as conn:
+        for queue in ("orders", "audit"):
+            payload, headers = encode_payload(queue)
+            await conn.execute(insert(outbox_table).values(queue=queue, payload=payload, headers=headers))
+
+    single_attempts = 0
+
+    def observe(_conn, _cursor, statement: str, _params, _context, _executemany) -> None:
+        nonlocal single_attempts
+        if statement.startswith("WITH queues AS"):
+            single_attempts += 1
+
+    monkeypatch.setattr(broker.client, "_fetch_group", fail_group)
+    event.listen(pg_engine.sync_engine, "before_cursor_execute", observe)
+    try:
+        async with broker:
+            await _wait_until(lambda: sorted(handled) == ["audit", "orders"])
+    finally:
+        event.remove(pg_engine.sync_engine, "before_cursor_execute", observe)
+    assert grouped_attempts >= 1
+    assert single_attempts >= 2
+
+
+async def test_stopping_one_subscriber_does_not_cancel_its_group_claim(pg_engine, outbox_table, monkeypatch) -> None:
+    broker = OutboxBroker(pg_engine, outbox_table=outbox_table, graceful_timeout=0.1)
+    left = broker.subscriber("orders")
+    client = broker.client
+    assert isinstance(client, OutboxClient)
+    original = client._fetch_group  # noqa: SLF001
+    claimed = asyncio.Event()
+    release = asyncio.Event()
+    handled: list[str] = []
+
+    async def hold_claim(*args, **kwargs):
+        rows = await original(*args, **kwargs)
+        claimed.set()
+        await release.wait()
+        return rows
+
+    async def handle(body: str) -> None:
+        handled.append(body)
+
+    left(handle)
+    broker.subscriber("audit")(handle)
+    async with pg_engine.begin() as conn:
+        for queue in ("orders", "audit"):
+            payload, headers = encode_payload(queue)
+            await conn.execute(insert(outbox_table).values(queue=queue, payload=payload, headers=headers))
+
+    monkeypatch.setattr(client, "_fetch_group", hold_claim)
+    async with broker:
+        try:
+            await asyncio.wait_for(claimed.wait(), timeout=2.0)
+            await left.stop()
+        finally:
+            release.set()
+        await _wait_until(lambda: handled == ["audit"])
+    async with pg_engine.connect() as conn:
+        remaining = await conn.scalars(select(outbox_table.c.queue))
+        assert remaining.all() == ["orders"]
+
+
+async def test_group_skips_a_subscriber_that_stops_before_claiming(pg_engine, outbox_table) -> None:
+    broker = OutboxBroker(pg_engine, outbox_table=outbox_table)
+    left = broker.subscriber("orders")
+    handled: list[str] = []
+
+    async def handle(body: str) -> None:
+        handled.append(body)
+
+    left(handle)
+    broker.subscriber("audit")(handle)
+    async with pg_engine.begin() as conn:
+        for queue in ("orders", "audit"):
+            payload, headers = encode_payload(queue)
+            await conn.execute(insert(outbox_table).values(queue=queue, payload=payload, headers=headers))
+
+    async with broker:
+        async with left._claim_lock:  # noqa: SLF001
+            await _wait_until(lambda: left._claim_result is not None, timeout=1.0)  # noqa: SLF001
+            stopping = asyncio.create_task(left.stop())
+            await _wait_until(lambda: left._stopping, timeout=1.0)  # noqa: SLF001
+        await stopping
+        await _wait_until(lambda: handled == ["audit"])
+    async with pg_engine.connect() as conn:
+        remaining = await conn.execute(select(outbox_table.c.queue, outbox_table.c.acquired_token))
+        assert remaining.all() == [("orders", None)]
 
 
 async def test_concurrent_drain_with_eight_workers_holds_pool_bounded(pg_engine, outbox_table) -> None:

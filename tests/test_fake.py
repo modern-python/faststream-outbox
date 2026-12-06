@@ -925,15 +925,81 @@ async def test_loop_mode_delays_delivery_by_next_attempt_at() -> None:
     assert received == ["delayed"]
 
 
-async def test_loop_mode_fetch_loop_recovers_from_client_error() -> None:
-    class FlakyFetchClient(FakeOutboxClient):
-        def __init__(self) -> None:
-            super().__init__()
-            self._raised = False
+async def test_shared_fetch_loop_keeps_other_subscribers_moving_during_a_stalled_claim() -> None:
+    started = asyncio.Event()
+    release = asyncio.Event()
+    delivered = asyncio.Event()
 
+    class StallingFetchClient(FakeOutboxClient):
         async def fetch(self, conn, queues, *, limit, lease_ttl_seconds):
-            if not self._raised:
-                self._raised = True
+            if queues == ["slow"]:
+                started.set()
+                await release.wait()
+            return await super().fetch(conn, queues, limit=limit, lease_ttl_seconds=lease_ttl_seconds)
+
+    broker = _make_broker()
+
+    @broker.subscriber("slow")
+    async def slow(body: str) -> None: ...
+
+    @broker.subscriber("fast")
+    async def fast(body: str) -> None:
+        assert body == "ready"
+        delivered.set()
+
+    test_broker = TestOutboxBroker(broker, run_loops=True)
+    test_broker.fake_client = StallingFetchClient()
+    async with test_broker:
+        try:
+            assert all(len(sub.tasks) == 1 for sub in broker._subscribers)  # noqa: SLF001
+            await asyncio.wait_for(started.wait(), timeout=2.0)
+            payload, headers = encode_payload("ready")
+            test_broker.feed("fast", payload, headers=headers)
+            await asyncio.wait_for(delivered.wait(), timeout=2.0)
+        finally:
+            release.set()
+
+
+async def test_shared_fetch_loop_bounds_concurrent_claims_and_serves_waiting_subscribers() -> None:
+    started: set[str] = set()
+    release = asyncio.Event()
+    broker = _make_broker()
+    queues = {f"queue_{i}" for i in range(10)}
+
+    class BlockingFetchClient(FakeOutboxClient):
+        async def fetch(self, conn, queues, *, limit, lease_ttl_seconds):
+            started.update(queues)
+            await release.wait()
+            return await super().fetch(conn, queues, limit=limit, lease_ttl_seconds=lease_ttl_seconds)
+
+    async def handle(body: str) -> None: ...
+
+    for queue in sorted(queues):
+        broker.subscriber(queue)(handle)
+
+    test_broker = TestOutboxBroker(broker, run_loops=True)
+    test_broker.fake_client = BlockingFetchClient()
+    async with test_broker:
+        try:
+            await _wait_until(lambda: len(started) >= 8, timeout=1.0)
+            assert len(started) == 8
+        finally:
+            release.set()
+        await _wait_until(lambda: started == queues, timeout=1.0)
+
+
+async def test_loop_mode_fetch_loop_recovers_from_client_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("faststream_outbox._fetch_scheduler._BACKOFF_RESET_THRESHOLD_SECONDS", 0.0)
+    first_poll = asyncio.Event()
+    failed = asyncio.Event()
+
+    class FlakyFetchClient(FakeOutboxClient):
+        async def fetch(self, conn, queues, *, limit, lease_ttl_seconds):
+            if not first_poll.is_set():
+                first_poll.set()
+                return []
+            if not failed.is_set():
+                failed.set()
                 msg = "transient db error"
                 raise RuntimeError(msg)
             return await super().fetch(conn, queues, limit=limit, lease_ttl_seconds=lease_ttl_seconds)
@@ -948,6 +1014,7 @@ async def test_loop_mode_fetch_loop_recovers_from_client_error() -> None:
     test_broker = TestOutboxBroker(broker, run_loops=True)
     test_broker.fake_client = FlakyFetchClient()
     async with test_broker:
+        await asyncio.wait_for(failed.wait(), timeout=1.0)
         p, h = encode_payload("after-error")
         test_broker.feed("orders", p, headers=h)
         await _wait_until(lambda: received, timeout=5.0)
@@ -1127,8 +1194,7 @@ async def test_loop_mode_spawns_each_loop_once() -> None:
     test_broker = TestOutboxBroker(broker, run_loops=True)
     async with test_broker:
         sub = next(iter(broker._subscribers))  # noqa: SLF001
-        # max_workers=1 → exactly 1 worker loop + 1 fetch loop = 2 tasks (the bug spawned 4).
-        assert len(sub.tasks) == 2
+        assert len(sub.tasks) == 1
 
 
 async def test_loop_mode_cancels_loop_tasks_on_context_exit() -> None:
@@ -2380,6 +2446,31 @@ async def test_stop_waits_for_a_claim_in_progress_before_draining() -> None:
 
     assert handled == ["x"]
     assert fake.rows == []
+
+
+async def test_subscriber_stop_cancels_a_claim_that_exceeds_the_drain_timeout() -> None:
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+    broker = OutboxBroker(outbox_table=make_outbox_table(MetaData()), graceful_timeout=0.05)
+    sub = broker.subscriber("orders")
+
+    @sub
+    async def handle(body: str) -> None: ...
+
+    test_broker = TestOutboxBroker(broker, run_loops=True)
+
+    async def stall(*args: object, **kwargs: object) -> None:  # noqa: ARG001
+        started.set()
+        try:
+            await asyncio.Future()
+        finally:
+            cancelled.set()
+
+    with patch.object(test_broker.fake_client, "fetch", stall):
+        async with test_broker:
+            await asyncio.wait_for(started.wait(), timeout=1.0)
+            await asyncio.wait_for(sub.stop(), timeout=1.0)
+            assert cancelled.is_set()
 
 
 async def test_stop_discards_rows_left_in_memory_after_a_drain_timeout() -> None:

@@ -116,7 +116,7 @@ connection is available for the broker listener.
 
 See [Installation § Optional extras
 ](../introduction/installation.md#optional-extras) and [How it works §
-Fetch loop](../introduction/how-it-works.md#subscriber-two-async-loops).
+Fetch loop](../introduction/how-it-works.md#subscriber-fetch-and-worker-loops).
 
 ## Subscriber dispatch never starts; rows pile up { #subscriber-blocks-at-brokerstart }
 

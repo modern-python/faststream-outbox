@@ -277,7 +277,7 @@ got order 1
 ```
 
 That `got order 1` line is your handler firing. The row was inserted by
-the `@app.after_startup` hook, the subscriber's fetch loop picked it up,
+the `@app.after_startup` hook, the broker's fetch loop picked it up,
 dispatched it, the handler ran, and the row was deleted.
 
 Press `Ctrl-C`:

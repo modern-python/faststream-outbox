@@ -120,6 +120,14 @@ class _FakeHarness:
     async def fetch(self, queues: list[str], *, limit: int, lease_ttl_seconds: float) -> list[OutboxInnerMessage]:
         return await self._client.fetch(None, queues, limit=limit, lease_ttl_seconds=lease_ttl_seconds)
 
+    async def fetch_group(
+        self, requests: list[tuple[frozenset[str], int]], *, lease_ttl_seconds: float
+    ) -> list[OutboxInnerMessage]:
+        rows = []
+        for queues, limit in requests:
+            rows.extend(await self.fetch(sorted(queues), limit=limit, lease_ttl_seconds=lease_ttl_seconds))
+        return sorted(rows, key=lambda row: (row.next_attempt_at, row.id))
+
     async def delete(
         self,
         message_id: int,
@@ -260,6 +268,12 @@ class _RealHarness:
     async def fetch(self, queues: list[str], *, limit: int, lease_ttl_seconds: float) -> list[OutboxInnerMessage]:
         async with self._engine.connect() as conn:
             return await self._client.fetch(conn, queues, limit=limit, lease_ttl_seconds=lease_ttl_seconds)
+
+    async def fetch_group(
+        self, requests: list[tuple[frozenset[str], int]], *, lease_ttl_seconds: float
+    ) -> list[OutboxInnerMessage]:
+        async with self._engine.connect() as conn:
+            return await self._client._fetch_group(conn, requests, lease_ttl_seconds=lease_ttl_seconds)  # noqa: SLF001
 
     async def delete(
         self,
@@ -657,6 +671,29 @@ async def test_fetch_selects_oldest_across_pending_and_expired_leases(contract: 
     await contract.seed(queue="orders", next_attempt_offset=-10.0)
     msgs = await contract.fetch(["orders"], limit=2, lease_ttl_seconds=60.0)
     assert {m.id for m in msgs} == {rid_expired, rid_pending}
+
+
+async def test_group_claim_preserves_limits_and_lease_eligibility(contract: _Harness) -> None:
+    stale_token = uuid.uuid4()
+    await contract.seed(queue="orders", next_attempt_offset=-50, leased_token=uuid.uuid4(), acquired_age=5)
+    expired = await contract.seed(
+        queue="priority", next_attempt_offset=-40, leased_token=stale_token, acquired_age=100, deliveries_count=2
+    )
+    oldest_pending = await contract.seed(queue="orders", next_attempt_offset=-30)
+    await contract.seed(queue="priority", next_attempt_offset=-20)
+    await contract.seed(queue="audit", next_attempt_offset=3600)
+    audit = await contract.seed(queue="audit", next_attempt_offset=-10)
+    await contract.seed(queue="other", next_attempt_offset=-100)
+
+    rows = await contract.fetch_group(
+        [(frozenset({"orders", "priority"}), 2), (frozenset({"audit"}), 1)], lease_ttl_seconds=60.0
+    )
+    assert [(row.id, row.deliveries_count) for row in rows] == [(expired, 3), (oldest_pending, 1), (audit, 1)]
+    token = rows[0].acquired_token
+    assert token is not None
+    assert token != stale_token
+    assert not await contract.delete(expired, stale_token)
+    assert await contract.delete(expired, token)
 
 
 async def test_fetch_respects_limit(contract: _Harness) -> None:
