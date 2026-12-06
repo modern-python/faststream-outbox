@@ -54,5 +54,5 @@ contract. Use the broker or scoped publisher for application writes and
 
 `faststream_outbox.router.OutboxRoute` and the `handlers` constructor argument
 on the broker-level `OutboxRouter` are deprecated. See
-[migrating delayed route registration](router.md#migrating-delayed-route-registration)
+[upgrading to faststream-outbox 1.x](../migration/to-1.x.md#delayed-route-registration)
 for the direct registration form.

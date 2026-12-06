@@ -51,32 +51,8 @@ broker.include_router(router)
 app = FastStream(broker)
 ```
 
-## Migrating delayed route registration
-
-`faststream_outbox.router.OutboxRoute` and the broker router's
-`OutboxRouter(handlers=...)` argument are deprecated. Both emit
-`DeprecationWarning` and still register handlers during the deprecation period.
-
-Replace `OutboxRouter(handlers=[OutboxRoute(handle_order, "orders", max_workers=4)])`
-with direct registration. This form works for handlers imported from other
-modules or discovered at runtime.
-
-```python
-from faststream_outbox import OutboxRouter
-
-
-async def handle_order(order_id: int) -> None:
-    print(f"order {order_id}")
-
-
-router = OutboxRouter()
-router.subscriber("orders", max_workers=4)(handle_order)
-```
-
-Register handlers before passing the router to `broker.include_router(router)`.
-For multiple handlers, keep the same registration order. Pass the original
-[subscriber options](subscriber.md), including dependencies, parser, decoder,
-and AsyncAPI metadata, to `router.subscriber()`.
+For `OutboxRoute` or `OutboxRouter(handlers=...)`, see
+[upgrading to faststream-outbox 1.x](../migration/to-1.x.md#delayed-route-registration).
 
 ## Gotcha: walking every subscriber
 
