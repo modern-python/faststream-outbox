@@ -31,6 +31,7 @@ nav:
       - Setup Prometheus and OpenTelemetry: usage/setup-prometheus-opentelemetry.md
       - 'A messaging service, end-to-end': usage/messaging-service.md
   - Reference:
+      - Public API: usage/public-api.md
       - Subscriber: usage/subscriber.md
       - Publisher: usage/publisher.md
       - Router: usage/router.md

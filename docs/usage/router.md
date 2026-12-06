@@ -51,31 +51,40 @@ broker.include_router(router)
 app = FastStream(broker)
 ```
 
-## Defining routes up-front with `OutboxRoute`
+## Registering existing handlers
 
-`OutboxRoute` lets you declare handler + queue together without using
-decorators, which is useful for code-gen or plugin patterns:
+Use either direct registration or a declarative route list when handlers are
+defined in another module.
+
+### Direct registration
+
+```python
+from faststream_outbox import OutboxRouter
+
+from myapp.handlers import handle_order
+
+router = OutboxRouter()
+router.subscriber("orders", max_workers=4)(handle_order)
+```
+
+This uses the same `subscriber()` method as the decorator form above.
+
+### Declarative route list
 
 ```python
 from faststream_outbox import OutboxRouter
 from faststream_outbox.router import OutboxRoute
 
-
-async def handle_order(order_id: int) -> None:
-    print(f"order {order_id}")
-
+from myapp.handlers import handle_order
 
 router = OutboxRouter(
-    handlers=[
-        OutboxRoute(handle_order, "orders", max_workers=4),
-    ],
+    handlers=[OutboxRoute(handle_order, "orders", max_workers=4)],
 )
 ```
 
-All `@broker.subscriber` options (`max_workers`, `retry_strategy`,
-`fetch_batch_size`, `lease_ttl_seconds`, `max_deliveries`, `ack_policy`,
-…) are accepted by `OutboxRoute` and `router.subscriber`. See the
-[subscriber page](./subscriber.md) for the full list.
+Both forms accept the same [subscriber options](subscriber.md), including
+dependencies, parser, decoder, and AsyncAPI metadata. Register your handlers
+before calling `broker.include_router(router)`.
 
 ## Gotcha: walking every subscriber
 
