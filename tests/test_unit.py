@@ -1681,8 +1681,16 @@ def test_outbox_route_constructs() -> None:
 
     async def handler(body: str) -> None: ...
 
-    route = OutboxRoute(handler, "orders")
+    with pytest.warns(DeprecationWarning, match=r"OutboxRoute is deprecated.*router\.subscriber") as caught:
+        route = OutboxRoute(handler, "orders")
+    assert caught[0].filename == __file__
     assert route is not None
+
+
+def test_outbox_router_deprecates_explicit_empty_handlers() -> None:
+    with pytest.warns(DeprecationWarning, match=r"handlers=.*deprecated.*router\.subscriber") as caught:
+        OutboxRouter(handlers=())
+    assert caught[0].filename == __file__
 
 
 async def test_subscriber_specification_emits_one_channel_per_queue() -> None:
@@ -2930,7 +2938,11 @@ def test_outbox_route_forwards_query_timeout() -> None:
     async def handle(body: str) -> None: ...
 
     broker = _make_broker()
-    broker.include_router(OutboxRouter(handlers=(OutboxRoute(handle, "orders", query_timeout_seconds=5.0),)))
+    with pytest.warns(DeprecationWarning, match="OutboxRoute is deprecated"):
+        route = OutboxRoute(handle, "orders", query_timeout_seconds=5.0)
+    with pytest.warns(DeprecationWarning, match="handlers=.*deprecated"):
+        router = OutboxRouter(handlers=iter((route,)))
+    broker.include_router(router)
     sub = broker.subscribers[0]
     assert isinstance(sub, OutboxSubscriber)
     assert sub._config.query_timeout == 5.0  # noqa: SLF001

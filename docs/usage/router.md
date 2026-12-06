@@ -51,31 +51,32 @@ broker.include_router(router)
 app = FastStream(broker)
 ```
 
-## Defining routes up-front with `OutboxRoute`
+## Migrating delayed route registration
 
-`OutboxRoute` lets you declare handler + queue together without using
-decorators, which is useful for code-gen or plugin patterns:
+`faststream_outbox.router.OutboxRoute` and the broker router's
+`OutboxRouter(handlers=...)` argument are deprecated. Both emit
+`DeprecationWarning` and still register handlers during the deprecation period.
+
+Replace `OutboxRouter(handlers=[OutboxRoute(handle_order, "orders", max_workers=4)])`
+with direct registration. This form works for handlers imported from other
+modules or discovered at runtime.
 
 ```python
 from faststream_outbox import OutboxRouter
-from faststream_outbox.router import OutboxRoute
 
 
 async def handle_order(order_id: int) -> None:
     print(f"order {order_id}")
 
 
-router = OutboxRouter(
-    handlers=[
-        OutboxRoute(handle_order, "orders", max_workers=4),
-    ],
-)
+router = OutboxRouter()
+router.subscriber("orders", max_workers=4)(handle_order)
 ```
 
-All `@broker.subscriber` options (`max_workers`, `retry_strategy`,
-`fetch_batch_size`, `lease_ttl_seconds`, `max_deliveries`, `ack_policy`,
-…) are accepted by `OutboxRoute` and `router.subscriber`. See the
-[subscriber page](./subscriber.md) for the full list.
+Register handlers before passing the router to `broker.include_router(router)`.
+For multiple handlers, keep the same registration order. Pass the original
+[subscriber options](subscriber.md), including dependencies, parser, decoder,
+and AsyncAPI metadata, to `router.subscriber()`.
 
 ## Gotcha: walking every subscriber
 

@@ -1,3 +1,4 @@
+import warnings
 from collections.abc import Awaitable, Callable, Iterable, Sequence
 from typing import TYPE_CHECKING
 
@@ -18,7 +19,7 @@ if TYPE_CHECKING:
 
 
 class OutboxRoute(SubscriberRoute):
-    """Delayed-registration subscriber for use with ``OutboxRouter``."""
+    """Deprecated delayed registration. Use ``router.subscriber(queue)(handler)``."""
 
     def __init__(  # noqa: PLR0913
         self,
@@ -43,6 +44,11 @@ class OutboxRoute(SubscriberRoute):
         description_: str | None = None,
         include_in_schema: bool = True,
     ) -> None:
+        warnings.warn(
+            "OutboxRoute is deprecated. Use router.subscriber(queues, **options)(handler).",
+            DeprecationWarning,
+            stacklevel=2,
+        )
         super().__init__(
             call=call,
             queues=queues,
@@ -77,7 +83,7 @@ class OutboxRouter(OutboxRegistrator, BrokerRouter[OutboxInnerMessage, OutboxBro
 
     def __init__(
         self,
-        handlers: Iterable[OutboxRoute] = (),
+        handlers: Iterable[OutboxRoute] | None = None,
         *,
         dependencies: Sequence["Dependant"] = (),
         middlewares: Sequence[BrokerMiddleware[OutboxInnerMessage]] = (),
@@ -86,6 +92,13 @@ class OutboxRouter(OutboxRegistrator, BrokerRouter[OutboxInnerMessage, OutboxBro
         include_in_schema: bool | None = None,
         routers: Sequence[OutboxRegistrator] = (),
     ) -> None:
+        if handlers is not None:
+            warnings.warn(
+                "OutboxRouter(handlers=...) is deprecated. Register handlers with "
+                "router.subscriber(queues, **options)(handler) before including the router.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
         # OutboxBrokerConfig (vs the parent BrokerConfig) keeps the typed-config
         # contract of OutboxRegistrator. The outbox-specific fields (engine, client)
         # stay None on the router; broker.include_router merges the broker's
@@ -98,6 +111,6 @@ class OutboxRouter(OutboxRegistrator, BrokerRouter[OutboxInnerMessage, OutboxBro
                 broker_decoder=decoder,
                 include_in_schema=include_in_schema,
             ),
-            handlers=handlers,
+            handlers=() if handlers is None else handlers,
             routers=routers,
         )
