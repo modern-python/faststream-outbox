@@ -39,7 +39,7 @@ why).
 | Your workload | Reach for | Why |
 |---|---|---|
 | Many rows to one queue in one transaction (bulk / `publish_batch`) | Nothing (NOTIFY dedup is automatic) | The redundant `pg_notify` round-trips are already gone; delivery is unchanged. |
-| High terminal throughput, idempotent handlers, few workers | `terminal_flush_batch_size` > 1 | Collapses per-message `DELETE`s into one per batch; reaches high throughput without spending more workers' connections. |
+| High terminal throughput, idempotent handlers, few workers | `terminal_flush_batch_size` > 1 | Collapses per-message `DELETE`s into one per batch; reduces writes and connection checkouts during a backlog drain. |
 | Exactly-once-sensitive or low-volume queue | Leave `terminal_flush_batch_size=1` | Batching widens the crash-redelivery window, which is not worth it here. |
 | Table bloating / vacuum can't keep up under sustained churn | `outbox_autovacuum_ddl(...)`, and raise the throughput knob | Eligibility settings fire vacuum sooner; `vacuum_cost_delay` lets it keep pace. |
 | Need more parallel handler capacity | `max_workers` / `fetch_batch_size` | More concurrency, but mind the [connection budget](../usage/subscriber.md#connection-budget). |

@@ -27,9 +27,9 @@ from faststream._internal.types import BrokerMiddleware, CustomCallable
 from faststream.exceptions import IncorrectState
 from faststream.specification.schema import BrokerSpec
 from faststream.specification.schema.extra import Tag, TagDict
-from sqlalchemy.pool import QueuePool
 from typing_extensions import override
 
+from faststream_outbox._listener import run_listener
 from faststream_outbox._session import SessionOrConnection, require_session_or_connection
 from faststream_outbox.client import AbstractOutboxClient, OutboxClient
 from faststream_outbox.configs import LastExceptionRenderer, OutboxBrokerConfig
@@ -203,6 +203,7 @@ class OutboxBroker(
         # repeated start() calls (e.g. the test harness calls start() twice) each
         # only emit the warning once.
         self._warned_foreign_config_ids: set[int] = set()
+        self._listener_task: asyncio.Task[None] | None = None
 
     @property
     def client(self) -> AbstractOutboxClient:
@@ -232,12 +233,27 @@ class OutboxBroker(
 
     @override
     async def start(self) -> None:
-        self._check_pool_capacity()
         await self.connect()
         await super().start()
         self._warn_on_unstarted_foreign_publishers()
         self._warn_on_duplicate_queues()
         await self._start_queue_lag()
+        client = self.config.broker_config.client
+        engine = client.engine if client is not None else None
+        if (
+            self._listener_task is None
+            and engine is not None
+            and engine.url.drivername == "postgresql+asyncpg"
+            and any(sub.calls for sub in self.subscribers)
+        ):
+            self._listener_task = asyncio.create_task(
+                run_listener(engine, f"outbox_{self._outbox_table.name}", self._wake_subscribers)
+            )
+
+    def _wake_subscribers(self, queue: str | None) -> None:
+        for sub in self.subscribers:
+            if isinstance(sub, OutboxSubscriber):
+                sub._wake_for_notification(queue)  # noqa: SLF001
 
     async def _start_queue_lag(self) -> None:
         """Start the recorder's sampler for the queues registered on this broker."""
@@ -258,31 +274,6 @@ class OutboxBroker(
         if context is not None:
             await context.__aenter__()
             self._queue_lag = context
-
-    def _check_pool_capacity(self) -> None:
-        """Raise when a fixed-size pool can't hold every subscriber's connections at once.
-
-        ``max_overflow`` has no public accessor; a missing ``_max_overflow`` skips the check
-        rather than failing startup.
-        """
-        engine = self.config.broker_config.engine
-        if engine is None:
-            return
-        pool = engine.pool
-        max_overflow = getattr(pool, "_max_overflow", None)
-        if not isinstance(pool, QueuePool) or not isinstance(max_overflow, int) or max_overflow < 0:
-            return
-        needed = sum(getattr(sub, "_pooled_connections", 0) for sub in self.subscribers)
-        capacity = pool.size() + max_overflow
-        if needed > capacity:
-            msg = (
-                f"Outbox subscribers need {needed} pooled connections for as long as they run (one fetch "
-                f"connection plus one per worker, for each subscriber), but the engine's pool allows "
-                f"{capacity} (pool_size={pool.size()} + max_overflow={max_overflow}). Raise pool_size or "
-                f"max_overflow on the engine, or lower max_workers, and leave room for the application's "
-                f"own sessions."
-            )
-            raise RuntimeError(msg)
 
     def _warn_on_duplicate_queues(self) -> None:
         # P22: the registration-time overlap warning only sees the broker's own
@@ -370,13 +361,20 @@ class OutboxBroker(
         # otherwise an external cancellation of stop() during the gather leaves
         # running=True over already-stopped subscribers (ping() would lie).
         self.running = False
+        listener, self._listener_task = self._listener_task, None
+        if listener is not None:
+            listener.cancel()
         queue_lag, self._queue_lag = self._queue_lag, None
-        if queue_lag is not None:
-            await queue_lag.__aexit__(None, None, None)
-        results = await asyncio.gather(
-            *(sub.stop() for sub in subs),
-            return_exceptions=True,
-        )
+        try:
+            if queue_lag is not None:
+                await queue_lag.__aexit__(None, None, None)
+            results = await asyncio.gather(
+                *(sub.stop() for sub in subs),
+                return_exceptions=True,
+            )
+        finally:
+            if listener is not None:
+                await asyncio.gather(listener, return_exceptions=True)
         for sub, result in zip(subs, results, strict=True):
             if isinstance(result, BaseException):
                 self._log_subscriber_stop_error(sub, result)

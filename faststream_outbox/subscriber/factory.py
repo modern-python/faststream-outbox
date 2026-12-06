@@ -18,7 +18,7 @@ def create_subscriber(  # noqa: PLR0913
     queues: list[str],
     max_workers: int,
     retry_strategy: "RetryStrategyProto | None",
-    fetch_batch_size: int,
+    fetch_batch_size: int | None,
     min_fetch_interval: float,
     max_fetch_interval: float,
     lease_ttl_seconds: float,
@@ -32,6 +32,8 @@ def create_subscriber(  # noqa: PLR0913
     description_: str | None = None,
     include_in_schema: bool = True,
 ) -> OutboxSubscriber:
+    if fetch_batch_size is None:
+        fetch_batch_size = max(10, terminal_flush_batch_size) if isinstance(terminal_flush_batch_size, int) else 10
     # Knob validation lives in OutboxSubscriberConfig.__post_init__ — constructing the
     # config below validates it, so every construction path is guarded (not just this one).
     usecase_config = OutboxSubscriberConfig(

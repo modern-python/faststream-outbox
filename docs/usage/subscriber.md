@@ -27,9 +27,8 @@ handler across several queues:
 async def handle(body: dict) -> None: ...
 ```
 
-The subscriber claims rows from any of its queues in a single fetch. Its
-[connection budget](#connection-budget) is unchanged: `max_workers + 1`
-pool connections regardless of how many queues it serves.
+The subscriber claims rows from any of its queues in a single fetch using
+one pooled connection for the batch.
 
 In the AsyncAPI document it appears as one channel per queue
 (`orders:Handle`, `refunds:Handle`), each addressed by that queue, rather
@@ -86,11 +85,11 @@ Per-subscriber knobs, passed to `@broker.subscriber("…", …)`:
 | Parameter | Default | Description |
 |---|---|---|
 | `max_workers` | `1` | Concurrent handlers per subscriber |
-| `fetch_batch_size` | `10` | Most rows held in memory and claimed per fetch. The next fetch runs once workers have taken half of them. |
+| `fetch_batch_size` | `10` | Maximum rows buffered and claimed per fetch. The next fetch runs once workers have taken half of them. Set to `None` to use `max(10, terminal_flush_batch_size)`. |
 | `min_fetch_interval` | `1.0` s | Base for the adaptive idle backoff (jittered ±50%, so an actual wait can land below it); no sleep at all while fetches keep returning rows |
 | `max_fetch_interval` | `10.0` s | Ceiling for the adaptive idle backoff (with jitter) |
 | `lease_ttl_seconds` | `60.0` s | How long a claim is valid before another fetch may reclaim it. Must exceed your handler's P99 with margin. |
-| `query_timeout_seconds` | `None` (uses `lease_ttl_seconds`) | Client-side cap on each fetch and terminal write. A statement still running when it expires is abandoned, its connection is closed, and the loop reconnects. Set it below a long lease so a lost primary is noticed sooner. Must be `> 0` and at most `lease_ttl_seconds`. See [Database failover](#database-failover). |
+| `query_timeout_seconds` | `None` (uses `lease_ttl_seconds`) | Client-side cap applied separately to connection acquisition and each fetch or terminal write. A statement still running when it expires is abandoned, its connection is closed, and the loop reconnects. Set it below a long lease so a lost primary is noticed sooner. Must be `> 0` and at most `lease_ttl_seconds`. See [Database failover](#database-failover). |
 | `max_deliveries` | `None` (unbounded) | Total claims (including lease-expiry re-claims) after which the row is dropped without invoking the handler. Defends against handlers that consistently wedge. Must be at least `1`; use `None`, not `0`, for no cap. |
 | `terminal_flush_batch_size` | `1` (off) | Coalesce completed terminal `DELETE`s into one `DELETE … RETURNING` per N rows. `1` is one round-trip per message (unchanged). Higher trades a wider crash-redelivery window for far fewer round-trips. See [Batching terminal deletes](#batching-terminal-deletes). |
 | `ack_policy` | `AckPolicy.NACK_ON_ERROR` | See [Ack policy](#ack-policy) |
@@ -185,6 +184,10 @@ A worker buffers completed rows and flushes when the buffer reaches
 buffered row was claimed half of `lease_ttl_seconds` ago. A lightly-loaded queue
 still flushes immediately and batching adds no latency; batching only engages
 under sustained load, and a buffered row is deleted before its lease can expire.
+Set `fetch_batch_size=None` to size claims for at least one terminal flush
+batch. This can improve backlog drain throughput when the default 10-row
+claim leaves terminal batches underfilled. Larger claims start more leases
+before their handlers run, so check the lease budget before enabling it.
 
 In the benchmark (5 000 messages, `fetch_batch_size=100`), the
 terminal round-trips drop from one per message to one per batch, a 100×
@@ -338,27 +341,21 @@ The base strategy also enforces `max_attempts` and
 
 ## Connection budget
 
-Each subscriber holds `max_workers + 1` long-lived SQLAlchemy pool
-connections (one writer per worker + one fetch), plus one connection for
-`LISTEN` when available. The `LISTEN` connection is checked out from the pool
-and then detached, so it doesn't count against the pool. Size your engine pool for
-`Σ subscribers × (max_workers + 1)`. With a fixed-size pool (SQLAlchemy's
-default `QueuePool`), `broker.start()` raises `RuntimeError` when
-`pool_size + max_overflow` is below that sum. `NullPool` and an unlimited
-`max_overflow=-1` aren't checked. The check counts only the subscribers, so
-leave room for the application's own sessions: if those take the remaining
-connections, the fetch and worker loops stall on pool checkout and show up as
-repeating reconnect ERROR logs. SQLAlchemy's default `pool_size=5,
-max_overflow=10` covers a handful of single-worker subscribers; raise it for
-larger fleets.
+Subscribers borrow an engine connection for each claim batch, terminal
+flush batch, or immediate retry or terminal write. They return it before
+running handlers, waiting for work, or backing off. Subscribers and
+application transactions share the engine's pool.
 
-Server-side, the footprint is one larger: the detached `LISTEN`
-connection still holds a Postgres backend, so each subscriber consumes
-`max_workers + 2` Postgres connections. The budget is per process:
-each replica opens its own pool and LISTEN connections, so your Postgres
-`max_connections` needs to cover `replicas × Σ subscribers × (max_workers +
-2)`, otherwise additional replicas (or rolling deployments) are refused at
-startup with `FATAL: too many connections`.
+Size the pool for peak concurrent SQL work across outbox operations, health
+checks, lag sampling, and application transactions. More workers can increase
+concurrent database demand. To reduce checkout overhead for successful
+deliveries, set `terminal_flush_batch_size` above 1.
+
+Each asyncpg broker with active subscribers uses one dedicated `LISTEN`
+connection, detached from the engine's pool after checkout. For PostgreSQL
+`max_connections`, add one session per listening broker to the potential
+connection usage of all pools and other clients. Include overlapping replicas
+during rolling deployments.
 
 *Operator-side: [Production checklist § Sizing](../operations/checklist.md#sizing).*
 
@@ -415,8 +412,8 @@ async def connect_to_primary() -> asyncpg.Connection:
 engine = create_async_engine("postgresql+asyncpg://", async_creator=connect_to_primary)
 ```
 
-The subscriber opens its fetch, writer and `LISTEN` connections through the
-engine, so the creator covers all of them. Keep the per-host timeout to a few
+Subscribers and the broker listener all connect through the engine, so the
+creator covers them. Keep the per-host timeout to a few
 seconds, since every reconnect pays it once for the dead host.
 
 `command_timeout` protects the application's own sessions. After a silent loss
@@ -435,10 +432,9 @@ How fast the subscriber recovers depends on how the old primary went away:
 - **It went silent** (the host lost power, or the network was partitioned).
   Statements hang because no error ever arrives. Each fetch and terminal write
   is capped at `query_timeout_seconds`, after which the connection is dropped and
-  the loop reconnects. When the fetch loop reconnects, the workers drop their
-  connections too before writing again. Recovery takes about
-  `query_timeout_seconds` plus up to `max_fetch_interval` for an idle subscriber
-  to run its next fetch, which is about 70 s with the defaults.
+  the loop backs off before borrowing another connection. An idle subscriber
+  can also wait up to `max_fetch_interval` before its next fetch. Recovery
+  can take longer if multiple pooled sockets are unresponsive.
   A subscriber with a long lease for slow handlers should set a shorter
   `query_timeout_seconds`.
 

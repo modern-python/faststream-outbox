@@ -65,9 +65,9 @@ bulk publish costs one NOTIFY, not one per row.
 
 Per subscriber, two loops run concurrently:
 
-The fetch loop owns a long-lived `AsyncConnection` for the fetch query and
-a separate raw asyncpg connection for `LISTEN outbox_<table>`. One statement
-claims rows:
+The fetch loop borrows a pooled connection for each claim batch. The broker
+shares one dedicated asyncpg connection for `LISTEN outbox_<table>` and routes
+notifications to subscribers serving the payload queue. One statement claims rows:
 
 ```sql
 WITH queues AS (SELECT DISTINCT unnest(:queues) AS name),
@@ -105,8 +105,8 @@ The query reclaims both unleased rows AND rows whose lease has expired
 (`acquired_at < now() - lease_ttl_seconds`), so there is no separate stuck-row
 reaper. The idle-sleep is short-circuited by NOTIFY via an `asyncio.Event`, so
 idle dispatch latency drops from up to `max_fetch_interval` (default 10s) to
-~10ms. If LISTEN setup fails (asyncpg missing, non-asyncpg driver, permission
-error), the loop logs once and falls back to polling.
+~10ms. Subscribers keep polling while LISTEN is unavailable, including
+while the broker reconnects its listener.
 
 The worker loop (× `max_workers`) pulls from an in-process
 `asyncio.Queue(maxsize=fetch_batch_size)`, dispatches each row via
@@ -114,8 +114,9 @@ The worker loop (× `max_workers`) pulls from an in-process
 flushes the row's terminal state (`DELETE` on success, `UPDATE
 next_attempt_at` for retry). Once workers have taken half of that queue, they
 wake the fetch loop for the next claim, so a backlog drains at database speed
-without waiting for a NOTIFY or the poll interval. Each worker owns a long-lived
-`AsyncConnection`, so draining N rows costs O(workers) pool checkouts, not O(rows).
+without waiting for a NOTIFY or the poll interval. A worker borrows a
+connection for each terminal flush batch or immediate retry or terminal write.
+Handlers run without a connection reserved by their worker.
 
 ## The lease-token invariant
 

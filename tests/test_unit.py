@@ -26,7 +26,6 @@ from pydantic import BaseModel
 from sqlalchemy import MetaData, Table
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
-from sqlalchemy.pool import NullPool, QueuePool
 from typing_extensions import get_protocol_members
 
 from faststream_outbox import (
@@ -43,6 +42,7 @@ from faststream_outbox import (
     make_outbox_table,
     outbox_autovacuum_ddl,
 )
+from faststream_outbox._listener import run_listener
 from faststream_outbox.annotations import OutboxMessage as AnnotatedOutboxMessage
 from faststream_outbox.broker import OutboxParamsStorage
 from faststream_outbox.client import OutboxClient
@@ -1852,23 +1852,18 @@ def _make_subscriber_for_listener_test() -> OutboxSubscriber:
     return next(iter(broker._subscribers))  # noqa: SLF001
 
 
-def test_on_notify_wakes_only_for_served_queues() -> None:
-    """P14: NOTIFY payload is the queue name; only wake for queues this subscriber serves."""
-    sub = _make_subscriber_for_listener_test()  # serves "orders"
-    sub._notify_event.clear()  # noqa: SLF001
-    sub._on_notify(None, 123, "outbox_outbox", "orders")  # noqa: SLF001  # served
-    assert sub._notify_event.is_set()  # noqa: SLF001
+def test_notification_wakes_only_for_served_queues() -> None:
+    sub = _make_subscriber_for_listener_test()
+    sub.running = True
 
-    sub._notify_event.clear()  # noqa: SLF001
-    sub._on_notify(None, 123, "outbox_outbox", "other-queue")  # noqa: SLF001  # not served
+    sub._wake_for_notification("other-queue")  # noqa: SLF001
     assert not sub._notify_event.is_set()  # noqa: SLF001
 
-
-def test_on_notify_wakes_conservatively_on_unexpected_payload() -> None:
-    """P14: an unexpected callback shape wakes (don't risk a missed delivery)."""
-    sub = _make_subscriber_for_listener_test()
+    sub._wake_for_notification("orders")  # noqa: SLF001
+    assert sub._notify_event.is_set()  # noqa: SLF001
     sub._notify_event.clear()  # noqa: SLF001
-    sub._on_notify()  # noqa: SLF001  # no args
+
+    sub._wake_for_notification(None)  # noqa: SLF001
     assert sub._notify_event.is_set()  # noqa: SLF001
 
 
@@ -1886,106 +1881,6 @@ async def test_stop_awaits_cancelled_tasks() -> None:
     assert tasks
     await sub.stop()
     assert all(t.done() for t in tasks)  # gather() awaited the cancellations
-
-
-async def test_open_listen_connection_returns_none_for_non_asyncpg_driver() -> None:
-    sub = _make_subscriber_for_listener_test()
-    engine = MagicMock()
-    engine.url.drivername = "postgresql"  # no +asyncpg suffix
-
-    result = await sub._open_listen_connection(engine)  # noqa: SLF001
-
-    assert result is None
-
-
-async def test_open_listen_connection_returns_none_when_checkout_fails() -> None:
-    sub = _make_subscriber_for_listener_test()
-    engine = MagicMock()
-    engine.url.drivername = "postgresql+asyncpg"
-    engine.raw_connection = AsyncMock(side_effect=OSError("boom"))
-
-    with patch.object(sub, "_log") as log_mock:
-        result = await sub._open_listen_connection(engine)  # noqa: SLF001
-
-    assert result is None
-    log_mock.assert_called_once()
-    assert "LISTEN setup failed" in log_mock.call_args.kwargs["message"]
-
-
-async def test_open_listen_connection_detaches_pooled_connection() -> None:
-    """The LISTEN connection leaves the pool, so no other checkout can be handed it."""
-    sub = _make_subscriber_for_listener_test()
-    pooled = MagicMock()
-    pooled.driver_connection.add_listener = AsyncMock()
-    engine = MagicMock()
-    engine.url.drivername = "postgresql+asyncpg"
-    engine.raw_connection = AsyncMock(return_value=pooled)
-
-    with patch.object(OutboxSubscriber, "_notify_channel", new="outbox_orders"):
-        result = await sub._open_listen_connection(engine)  # noqa: SLF001
-
-    assert result is pooled.driver_connection
-    pooled.detach.assert_called_once_with()
-    pooled.driver_connection.add_listener.assert_awaited_once()
-
-
-# --- listen_conn health check (H2 — silent listener death) ---
-
-
-async def test_fetch_inner_raises_when_listen_health_check_errors(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A dead listen_conn must surface as an exception so the outer loop reconnects."""
-    monkeypatch.setattr("faststream_outbox.subscriber.usecase._LISTEN_HEALTH_CHECK_INTERVAL", 0.0)
-    sub = _make_subscriber_for_listener_test()
-    sub.running = True
-
-    fake_listen_conn = MagicMock()
-    fake_listen_conn.fetchval = AsyncMock(side_effect=ConnectionResetError("listener dead"))
-
-    with pytest.raises(ConnectionResetError):
-        await sub._fetch_inner(fetch_conn=None, listen_conn=fake_listen_conn)  # noqa: SLF001
-
-    fake_listen_conn.fetchval.assert_awaited_once_with("SELECT 1")
-
-
-async def test_fetch_inner_listen_health_check_succeeds_and_resumes(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A healthy listen_conn probe updates last_listen_check and the loop continues."""
-    monkeypatch.setattr("faststream_outbox.subscriber.usecase._LISTEN_HEALTH_CHECK_INTERVAL", 0.0)
-    sub = _make_subscriber_for_listener_test()
-    sub.running = True
-
-    fake_listen_conn = MagicMock()
-
-    async def _ok_then_stop(*_args: object) -> int:
-        sub.running = False
-        return 1
-
-    fake_listen_conn.fetchval = _ok_then_stop
-
-    # Bypass the fetch branch by saturating inflight; the health check still runs before that.
-    for _ in range(sub._inflight.maxsize):  # noqa: SLF001
-        sub._inflight.put_nowait(MagicMock())  # noqa: SLF001
-
-    await sub._fetch_inner(fetch_conn=None, listen_conn=fake_listen_conn)  # noqa: SLF001
-
-
-async def test_fetch_inner_raises_on_listen_health_check_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A listen_conn whose probe hangs must surface as TimeoutError via wait_for."""
-    monkeypatch.setattr("faststream_outbox.subscriber.usecase._LISTEN_HEALTH_CHECK_INTERVAL", 0.0)
-    monkeypatch.setattr("faststream_outbox.subscriber.usecase._LISTEN_HEALTH_CHECK_TIMEOUT", 0.01)
-    sub = _make_subscriber_for_listener_test()
-    sub.running = True
-
-    async def _hang(*_args: object) -> None:
-        await asyncio.sleep(60)
-
-    fake_listen_conn = MagicMock()
-    fake_listen_conn.fetchval = _hang
-
-    with pytest.raises(TimeoutError):
-        await sub._fetch_inner(fetch_conn=None, listen_conn=fake_listen_conn)  # noqa: SLF001
-
-
-# --- M3 — per-worker cached writer connection -----------------------------------------
 
 
 def _make_broker_for_dispatch(fake: FakeOutboxClient) -> tuple[OutboxBroker, TestOutboxBroker]:
@@ -2624,41 +2519,8 @@ async def test_worker_inner_exit_flush_timeout_still_task_dones_the_buffer() -> 
         await asyncio.wait_for(sub._inflight.join(), timeout=1.0)  # noqa: SLF001
 
 
-async def test_worker_loop_opens_writer_conn_once_when_engine_available() -> None:
-    """The worker loop opens exactly one writer conn per iteration of its outer reconnect wrapper."""
-    fake = FakeOutboxClient()
-    broker, test_broker = _make_broker_for_dispatch(fake)
-    fake_engine = MagicMock()
-    fake_conn = MagicMock()
-    fake_conn.execution_options = AsyncMock(return_value=fake_conn)
-    aenter = AsyncMock(return_value=fake_conn)
-    aexit = AsyncMock(return_value=None)
-    fake_engine.connect.return_value.__aenter__ = aenter
-    fake_engine.connect.return_value.__aexit__ = aexit
-    seen_conns: list[object] = []
-
-    async with test_broker:
-        sub = next(iter(broker._subscribers))  # noqa: SLF001
-        sub.running = True
-
-        async def _inner_then_stop(*, writer_conn: object) -> None:
-            seen_conns.append(writer_conn)
-            sub.running = False
-
-        # FakeOutboxClient.engine returns None by default; override so worker takes engine-present branch.
-        with (
-            patch.object(type(fake), "engine", new_callable=lambda: property(lambda _self: fake_engine)),
-            patch.object(sub, "_worker_inner", new=_inner_then_stop),
-        ):
-            await sub._worker_loop()  # noqa: SLF001
-
-    assert fake_engine.connect.call_count == 1
-    assert seen_conns == [fake_conn]
-    fake_conn.execution_options.assert_awaited_once_with(isolation_level="AUTOCOMMIT")
-
-
-async def test_open_worker_resources_sets_autocommit() -> None:
-    """INVARIANT: the per-worker writer connection is AUTOCOMMIT.
+async def test_operation_connection_sets_autocommit() -> None:
+    """INVARIANT: subscriber operations borrow AUTOCOMMIT connections.
 
     Terminal writes are single statements whose correctness comes from the ``WHERE acquired_token =
     ...`` filter, not from transaction wrapping. Restoring an explicit BEGIN/COMMIT around them --
@@ -2676,66 +2538,25 @@ async def test_open_worker_resources_sets_autocommit() -> None:
 
     async with test_broker:
         sub = next(iter(broker._subscribers))  # noqa: SLF001
-        async with sub._open_worker_resources(fake_engine) as kwargs:  # noqa: SLF001
-            yielded = kwargs["writer_conn"]
+        with patch.object(type(fake), "engine", new=property(lambda _: fake_engine)):
+            async with sub._operation_connection() as yielded:  # noqa: SLF001
+                assert yielded is autocommit_conn
 
     raw_conn.execution_options.assert_awaited_once_with(isolation_level="AUTOCOMMIT")
-    assert yielded is autocommit_conn  # the configured conn, not the raw one
 
 
-async def test_open_worker_resources_yields_none_when_engine_is_none() -> None:
-    """``_open_worker_resources(None)`` yields ``writer_conn=None`` without touching execution_options."""
+async def test_operation_connection_yields_none_when_engine_is_none() -> None:
     fake = FakeOutboxClient()
     broker, test_broker = _make_broker_for_dispatch(fake)
 
     async with test_broker:
         sub = next(iter(broker._subscribers))  # noqa: SLF001
-        async with sub._open_worker_resources(None) as kwargs:  # noqa: SLF001
-            assert kwargs == {"writer_conn": None}
-
-
-async def test_worker_loop_takes_no_conn_path_when_engine_is_none() -> None:
-    """Test-broker path: FakeOutboxClient.engine is None → no engine.connect() call, writer_conn=None."""
-    fake = FakeOutboxClient()
-    broker, test_broker = _make_broker_for_dispatch(fake)
-    seen_conns: list[object] = []
-
-    async with test_broker:
-        sub = next(iter(broker._subscribers))  # noqa: SLF001
-        sub.running = True
-
-        async def _inner_then_stop(*, writer_conn: object) -> None:
-            seen_conns.append(writer_conn)
-            sub.running = False
-
-        with patch.object(sub, "_worker_inner", new=_inner_then_stop):
-            await sub._worker_loop()  # noqa: SLF001
-
-    assert seen_conns == [None]
-
-
-async def test_fetch_loop_takes_no_conn_path_when_engine_is_none() -> None:
-    """Test-broker path: FakeOutboxClient.engine is None → no engine.connect(), no listen_conn."""
-    fake = FakeOutboxClient()
-    broker, test_broker = _make_broker_for_dispatch(fake)
-    seen_kwargs: list[dict[str, object]] = []
-
-    async with test_broker:
-        sub = next(iter(broker._subscribers))  # noqa: SLF001
-        sub.running = True
-
-        async def _inner_then_stop(*, fetch_conn: object, listen_conn: object) -> None:
-            seen_kwargs.append({"fetch_conn": fetch_conn, "listen_conn": listen_conn})
-            sub.running = False
-
-        with patch.object(sub, "_fetch_inner", new=_inner_then_stop):
-            await sub._fetch_loop()  # noqa: SLF001
-
-    assert seen_kwargs == [{"fetch_conn": None, "listen_conn": None}]
+        async with sub._operation_connection() as conn:  # noqa: SLF001
+            assert conn is None
 
 
 async def test_worker_loop_reconnects_after_error(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A raised inner-loop error triggers backoff + a fresh engine.connect() on the next iteration."""
+    """A raised inner-loop error triggers backoff before restarting the worker."""
     sleeps: list[float] = []
 
     async def _record_sleep(delay: float) -> None:
@@ -2745,115 +2566,73 @@ async def test_worker_loop_reconnects_after_error(monkeypatch: pytest.MonkeyPatc
 
     fake = FakeOutboxClient()
     broker, test_broker = _make_broker_for_dispatch(fake)
-    fake_engine = MagicMock()
-    conn_a = MagicMock()
-    conn_a.execution_options = AsyncMock(return_value=conn_a)
-    conn_b = MagicMock()
-    conn_b.execution_options = AsyncMock(return_value=conn_b)
-    cm_a = MagicMock()
-    cm_a.__aenter__ = AsyncMock(return_value=conn_a)
-    cm_a.__aexit__ = AsyncMock(return_value=None)
-    cm_b = MagicMock()
-    cm_b.__aenter__ = AsyncMock(return_value=conn_b)
-    cm_b.__aexit__ = AsyncMock(return_value=None)
-    fake_engine.connect.side_effect = [cm_a, cm_b]
     call_count = {"n": 0}
 
     async with test_broker:
         sub = next(iter(broker._subscribers))  # noqa: SLF001
         sub.running = True
 
-        async def _raise_then_stop(*, writer_conn: object) -> None:  # noqa: ARG001
+        async def _raise_then_stop() -> None:
             call_count["n"] += 1
             if call_count["n"] == 1:
                 msg = "first iteration poisoned"
                 raise RuntimeError(msg)
             sub.running = False
 
-        with (
-            patch.object(type(fake), "engine", new_callable=lambda: property(lambda _self: fake_engine)),
-            patch.object(sub, "_worker_inner", new=_raise_then_stop),
-        ):
+        with patch.object(sub, "_worker_inner", new=_raise_then_stop):
             await sub._worker_loop()  # noqa: SLF001
 
-    assert fake_engine.connect.call_count == 2
     assert len(sleeps) == 1  # one backoff between iterations
     assert sleeps[0] > 0
 
 
-async def test_open_listen_connection_closes_conn_when_add_listener_fails() -> None:
-    """B4: checkout succeeded but add_listener() failed → close the orphaned conn, don't leak it."""
-    sub = _make_subscriber_for_listener_test()
-    fake_conn = MagicMock()
-    fake_conn.add_listener = AsyncMock(side_effect=OSError("listen rejected"))
-    fake_conn.close = AsyncMock()
+async def test_idle_listener_probes_connection(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("faststream_outbox._listener._HEALTH_CHECK_INTERVAL", 0.01)
+    probed = asyncio.Event()
+    conn = MagicMock()
+    conn.add_listener = AsyncMock()
+    conn.close = AsyncMock()
+    conn.fetchval = AsyncMock(side_effect=lambda _: probed.set())
     engine = MagicMock()
-    engine.url.drivername = "postgresql+asyncpg"
-    engine.raw_connection = AsyncMock(return_value=MagicMock(driver_connection=fake_conn))
-    with (
-        patch.object(OutboxSubscriber, "_notify_channel", new="outbox_orders"),
-        patch.object(sub, "_log"),
-    ):
-        result = await sub._open_listen_connection(engine)  # noqa: SLF001
-    assert result is None
-    fake_conn.close.assert_awaited_once()
+    engine.raw_connection = AsyncMock(return_value=MagicMock(driver_connection=conn))
+
+    task = asyncio.create_task(run_listener(engine, "outbox_orders", MagicMock()))
+    try:
+        await asyncio.wait_for(probed.wait(), timeout=2.0)
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+    conn.close.assert_awaited_once()
 
 
-async def test_open_listen_connection_raises_on_hung_add_listener() -> None:
-    """A LISTEN that never answers raises after query_timeout, so the fetch loop reconnects.
+async def test_listener_terminates_connection_when_setup_and_close_hang(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Bound listener setup and cleanup so retries do not leak a detached PostgreSQL session."""
+    monkeypatch.setattr("faststream_outbox._listener._LISTENER_TIMEOUT", 0.02)
 
-    A checkout can return an idle pooled socket that went silent with the old primary;
-    falling back to polling would leave NOTIFY off until the fetch loop next fails.
-    """
-    broker = _make_broker()
-
-    @broker.subscriber("orders", query_timeout_seconds=0.05)
-    async def handle(body: dict) -> None: ...
-
-    sub = next(iter(broker._subscribers))  # noqa: SLF001
-    driver_conn = MagicMock()
-
-    async def _hang(*_: object) -> None:
+    async def hang(*_args: object) -> None:
         await asyncio.Event().wait()
 
-    driver_conn.add_listener = _hang
-    driver_conn.close = AsyncMock()
+    terminated = asyncio.Event()
+    conn = MagicMock()
+    conn.add_listener = hang
+    conn.close = hang
+    conn.is_closed.return_value = False
+    conn.terminate.side_effect = terminated.set
+    pooled = MagicMock(driver_connection=conn)
     engine = MagicMock()
-    engine.url.drivername = "postgresql+asyncpg"
-    engine.raw_connection = AsyncMock(return_value=MagicMock(driver_connection=driver_conn))
-    with (
-        patch.object(OutboxSubscriber, "_notify_channel", new="outbox_orders"),
-        pytest.raises(TimeoutError),
-    ):
-        async with asyncio.timeout(2.0):
-            await sub._open_listen_connection(engine)  # noqa: SLF001
-    driver_conn.close.assert_awaited_once()
+    engine.raw_connection = AsyncMock(return_value=pooled)
+    wake = MagicMock()
 
+    task = asyncio.create_task(run_listener(engine, "outbox_orders", wake))
+    try:
+        await asyncio.wait_for(terminated.wait(), timeout=2.0)
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
 
-async def test_close_listen_connection_graceful_close_succeeds() -> None:
-    """S1: a healthy graceful close is awaited; terminate() is not used."""
-    sub = _make_subscriber_for_listener_test()
-    conn = MagicMock()
-    conn.close = AsyncMock()
-    conn.terminate = MagicMock()
-    await sub._close_listen_connection(conn)  # noqa: SLF001
-    conn.close.assert_awaited_once()
-    conn.terminate.assert_not_called()
-
-
-async def test_close_listen_connection_falls_back_to_terminate_on_hang(monkeypatch: pytest.MonkeyPatch) -> None:
-    """S1: a graceful close that hangs on a half-dead socket is bounded and falls back to terminate()."""
-    monkeypatch.setattr("faststream_outbox.subscriber.usecase._LISTEN_CLOSE_TIMEOUT", 0.05)
-    sub = _make_subscriber_for_listener_test()
-    conn = MagicMock()
-
-    async def _hang() -> None:
-        await asyncio.sleep(3600)
-
-    conn.close = _hang
-    conn.terminate = MagicMock()
-    await sub._close_listen_connection(conn)  # noqa: SLF001  # must return promptly, not hang
-    conn.terminate.assert_called_once()
+    pooled.detach.assert_called_once_with()
+    wake.assert_not_called()
 
 
 async def test_subscriber_start_resets_stopping_flag() -> None:
@@ -2873,15 +2652,7 @@ async def test_fetch_reconnect_loop_exits_on_drain_without_churning() -> None:
     """B1: with _stopping set, the fetch reconnect loop must exit, not re-open connections in a tight spin."""
     fake = FakeOutboxClient()
     broker, test_broker = _make_broker_for_dispatch(fake)
-    opens = {"n": 0}
-
-    @asynccontextmanager
-    async def _open(_engine: object) -> AsyncGenerator[dict[str, object]]:
-        opens["n"] += 1  # pragma: no cover - the drain guard exits before resources open
-        yield {}  # pragma: no cover - the drain guard exits before resources open
-
-    async def _inner_returns_immediately() -> None:
-        return  # pragma: no cover - inner is never entered during drain
+    inner = AsyncMock()
 
     async with test_broker:
         sub = next(iter(broker._subscribers))  # noqa: SLF001
@@ -2892,13 +2663,12 @@ async def test_fetch_reconnect_loop_exits_on_drain_without_churning() -> None:
         await asyncio.wait_for(
             sub._run_with_reconnect(  # noqa: SLF001
                 name="fetch",
-                open_resources=_open,
-                inner=_inner_returns_immediately,
+                inner=inner,
                 halt_on_drain=True,
             ),
             timeout=1.0,
         )
-    assert opens["n"] == 0  # never opened resources during drain
+    inner.assert_not_awaited()
 
 
 async def test_run_with_reconnect_resets_backoff_after_sustained_uptime(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2919,10 +2689,6 @@ async def test_run_with_reconnect_resets_backoff_after_sustained_uptime(monkeypa
     # threshold 0 → every failure counts as "sustained uptime" → reset before each increment
     monkeypatch.setattr("faststream_outbox.subscriber.usecase._BACKOFF_RESET_THRESHOLD_SECONDS", 0.0)
 
-    @asynccontextmanager
-    async def _open(_engine: object) -> AsyncGenerator[dict[str, object]]:
-        yield {}
-
     async with test_broker:
         sub = next(iter(broker._subscribers))  # noqa: SLF001
         sub.running = True
@@ -2937,65 +2703,22 @@ async def test_run_with_reconnect_resets_backoff_after_sustained_uptime(monkeypa
             raise RuntimeError(boom)
 
         with patch.object(sub, "_log"):
-            await sub._run_with_reconnect(name="t", open_resources=_open, inner=_inner)  # noqa: SLF001
+            await sub._run_with_reconnect(name="t", inner=_inner)  # noqa: SLF001
 
     # 3 failures, each preceded by a reset → _compute_backoff always sees attempt 1
     # (the buggy lifetime-accumulating counter would produce [1, 2, 3]).
     assert attempts == [1, 1, 1]
 
 
-async def test_run_with_reconnect_does_not_reset_backoff_when_open_fails(monkeypatch: pytest.MonkeyPatch) -> None:
-    """F1-06: a failing open (inner never runs) must NOT reset the backoff, even past the threshold."""
-    fake = FakeOutboxClient()
-    broker, test_broker = _make_broker_for_dispatch(fake)
-    attempts: list[int] = []
-
-    async def _no_sleep(_delay: float) -> None: ...
-
-    def _capture_backoff(attempt: int, ceiling: float, *, base: float = 1.0) -> float:
-        del ceiling, base
-        attempts.append(attempt)
-        return 0.0
-
-    monkeypatch.setattr("faststream_outbox.subscriber.usecase.anyio.sleep", _no_sleep)
-    monkeypatch.setattr("faststream_outbox.subscriber.usecase._compute_backoff", _capture_backoff)
-    # threshold 0 → the OLD code (started captured before open) would treat every failed
-    # open as "sustained uptime" and reset; the fix captures started only after open succeeds.
-    monkeypatch.setattr("faststream_outbox.subscriber.usecase._BACKOFF_RESET_THRESHOLD_SECONDS", 0.0)
-
-    async with test_broker:
-        sub = next(iter(broker._subscribers))  # noqa: SLF001
-        sub.running = True
-
-        @asynccontextmanager
-        async def _failing_open(_engine: object) -> AsyncGenerator[dict[str, object]]:
-            if len(attempts) >= 3:  # exit cleanly after observing 3 escalating attempts
-                sub.running = False
-                yield {}
-                return
-            boom = "open failed"
-            raise RuntimeError(boom)
-
-        async def _inner() -> None: ...
-
-        with patch.object(sub, "_log"):
-            await sub._run_with_reconnect(name="t", open_resources=_failing_open, inner=_inner)  # noqa: SLF001
-
-    # A failing open does NOT reset → attempts escalate. The pre-fix code reset each time → [1, 1, 1].
-    assert attempts == [1, 2, 3]
-
-
 async def test_run_with_reconnect_returns_when_client_is_gone() -> None:
     """A loop that finds no client, as after ``TestOutboxBroker`` restores ``None``, returns without opening."""
     sub = _make_subscriber_for_listener_test()
     sub.running = True
-    open_resources = MagicMock()
     inner = AsyncMock()
     await asyncio.wait_for(
-        sub._run_with_reconnect(name="worker", open_resources=open_resources, inner=inner),  # noqa: SLF001
+        sub._run_with_reconnect(name="worker", inner=inner),  # noqa: SLF001
         timeout=1.0,
     )
-    open_resources.assert_not_called()
     inner.assert_not_awaited()
 
 
@@ -3075,7 +2798,7 @@ async def test_fetch_inner_does_not_claim_during_drain() -> None:
         fetch_mock = AsyncMock(side_effect=_spy_fetch)
         with patch.object(fake, "fetch", new=fetch_mock):
             await asyncio.wait_for(
-                sub._fetch_inner(fetch_conn=None, listen_conn=None),  # noqa: SLF001
+                sub._fetch_inner(),  # noqa: SLF001
                 timeout=2.0,
             )
 
@@ -3506,7 +3229,7 @@ async def test_metrics_fetched_emits_with_count() -> None:
         return await FakeOutboxClient.fetch(fake, None, ["orders"], limit=3, lease_ttl_seconds=60.0)
 
     with patch.object(fake, "fetch", new=_stop_after):
-        await sub._fetch_inner(fetch_conn=None, listen_conn=None)  # noqa: SLF001
+        await sub._fetch_inner()  # noqa: SLF001
 
     fetched = [t for e, t in events if e == "fetched"]
     assert len(fetched) == 1
@@ -3527,7 +3250,7 @@ async def test_metrics_fetched_emits_count_zero_on_idle() -> None:
         return []
 
     with patch.object(fake, "fetch", new=_empty_then_stop):
-        await sub._fetch_inner(fetch_conn=None, listen_conn=None)  # noqa: SLF001
+        await sub._fetch_inner()  # noqa: SLF001
 
     fetched = [t for e, t in events if e == "fetched"]
     assert len(fetched) == 1
@@ -4497,67 +4220,3 @@ async def test_every_buffered_row_is_closed_by_one_event_with_a_duration(delete_
                 await sub._flush_buffer(buffer, writer_conn=None)  # noqa: SLF001
 
     _assert_dispatch_closed_once(events)
-
-
-def _broker_on_pool(**engine_kwargs: typing.Any) -> OutboxBroker:
-    return _make_broker(create_async_engine("postgresql+asyncpg://u:p@localhost/db", **engine_kwargs))
-
-
-def _subscribe(registrator: OutboxBroker | OutboxRouter, queue: str, max_workers: int) -> None:
-    @registrator.subscriber(queue, max_workers=max_workers)
-    async def handle(body: dict) -> None: ...
-
-
-async def test_start_rejects_a_pool_smaller_than_the_subscribers_hold() -> None:
-    """INVARIANT: ``start()`` refuses a fixed-size pool with fewer connections than the subscribers hold.
-
-    Each subscriber keeps ``1 + max_workers`` pooled connections for its whole life: the fetch connection
-    and one writer per worker. Below that total the loops wait on each other for connections, every
-    checkout times out after ``pool_timeout``, and the subscribers retry forever without consuming.
-    """
-    broker = _broker_on_pool(pool_size=2, max_overflow=1)
-    _subscribe(broker, "orders", max_workers=3)
-    try:
-        with pytest.raises(RuntimeError, match=r"need 4 pooled connections .* allows 3"):
-            await broker.start()
-    finally:
-        await broker.stop()
-        await broker.config.broker_config.engine.dispose()
-
-
-async def test_pool_check_counts_router_subscribers() -> None:
-    broker = _broker_on_pool(pool_size=2, max_overflow=0)
-    router = OutboxRouter()
-    _subscribe(router, "orders", max_workers=2)
-    broker.include_router(router)
-    with pytest.raises(RuntimeError, match="need 3 pooled connections"):
-        broker._check_pool_capacity()  # noqa: SLF001
-
-
-@pytest.mark.parametrize(
-    "engine_kwargs",
-    [
-        {"pool_size": 2, "max_overflow": 2},
-        {"poolclass": NullPool},
-        {"pool_size": 1, "max_overflow": -1},
-        {"pool_size": 0},
-    ],
-    ids=["exactly-enough", "null-pool", "unlimited-overflow", "unlimited-size"],
-)
-def test_pool_check_accepts_pools_that_fit_or_have_no_fixed_size(engine_kwargs: dict[str, typing.Any]) -> None:
-    broker = _broker_on_pool(**engine_kwargs)
-    _subscribe(broker, "orders", max_workers=3)
-    broker._check_pool_capacity()  # noqa: SLF001
-
-
-def test_pool_check_skips_a_broker_without_an_engine() -> None:
-    broker = _make_broker()
-    _subscribe(broker, "orders", max_workers=3)
-    broker._check_pool_capacity()  # noqa: SLF001
-
-
-def test_queue_pool_exposes_the_overflow_limit_the_pool_check_reads() -> None:
-    """``_max_overflow`` is private; this fails here, not at a user's startup, if SQLAlchemy renames it."""
-    pool = create_async_engine("postgresql+asyncpg://u:p@localhost/db", pool_size=3, max_overflow=4).pool
-    assert isinstance(pool, QueuePool)
-    assert pool._max_overflow == 4  # noqa: SLF001

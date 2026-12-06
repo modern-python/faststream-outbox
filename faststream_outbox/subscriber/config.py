@@ -204,7 +204,7 @@ class OutboxSubscriberConfig(SubscriberUsecaseConfig):
 
     @property
     def query_timeout(self) -> float:
-        """Client-side cap on each fetch and terminal write; ``lease_ttl_seconds`` unless set."""
+        """Timeout for connection acquisition and each fetch or terminal write."""
         return self.lease_ttl_seconds if self.query_timeout_seconds is None else self.query_timeout_seconds
 
     @property

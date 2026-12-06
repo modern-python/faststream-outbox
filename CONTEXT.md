@@ -38,7 +38,7 @@ expired-lease reclaim.
 _Avoid_: fetch (that is the loop and the client method), dequeue
 
 **Fetch loop**:
-The single per-subscriber task that runs the fetch CTE and owns the LISTEN connection.
+The single per-subscriber task that claims batches and wakes on broker notifications.
 _Avoid_: poller, reader
 
 **Worker loop**:
