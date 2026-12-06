@@ -29,7 +29,7 @@ class OutboxRegistrator(Registrator[OutboxInnerMessage, "OutboxBrokerConfig"]): 
         *,
         max_workers: int = 1,
         retry_strategy: "RetryStrategyProto | None" = None,
-        fetch_batch_size: int = 10,
+        fetch_batch_size: int | None = 10,
         min_fetch_interval: float = 1.0,
         max_fetch_interval: float = 10.0,
         lease_ttl_seconds: float = 60.0,

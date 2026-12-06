@@ -12,16 +12,11 @@ was verified exact both idle and under load:
   so ``calls_by_op['update']`` is ~0 on the happy path -- gate ``delete``, never that.
 * ``insert_calls`` -- the producer's INSERT count.
 
-``select_calls`` is the producer's pg_notify SELECT, gated with a small ABSOLUTE slack rather
-than exactly. ``pg_stat_statements`` is database-wide and the probe excludes only its own
-queries (``NOT ILIKE '%pg_stat%'``), so driver and dialect introspection -- SELECT-shaped, and
-emitted whenever a physical connection is established inside the measured window -- counts as
-workload work. SELECT is the only operation the environment also emits, so it is the only one
-that cannot be gated exactly.
-
-``other_calls`` counts BEGIN, COMMIT and other utility statements. The fetch and writer
-connections run in autocommit, so a consumer run sends almost none; it is gated with the same
-kind of absolute slack as ``select_calls``.
+The gate allows two extra SELECT or utility statements (``select_calls`` and
+``other_calls``) above baseline. The breakdown excludes listener health probes and
+asyncpg's type introspection, which depend on elapsed time and connection count.
+Both still contribute to total round trips. Transaction control counts toward
+``other_calls``, so losing autocommit on the consumer trips its gate.
 
 ``fetch_calls`` is the fetch CTE (``WITH ready AS (...) UPDATE``). The fetch loop claims once
 half a batch of slots is free, so the count lands between ``messages / fetch_batch_size`` and

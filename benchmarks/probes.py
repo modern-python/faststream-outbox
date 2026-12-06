@@ -99,17 +99,16 @@ _SNAPSHOT_SQL = text(
     """,
 )
 
-# Per-operation statement counts. pg_stat_statements holds one row per normalized query;
-# grouping sum(calls) by the lowercased leading SQL keyword isolates each operation so the
-# gate can assert load-independent per-message quantities (the terminal DELETE is exactly 1
-# per message on the happy path) instead of the total `calls`, which scales with the fetch
-# loop's wall-clock polling. Its own text contains 'pg_stat', so it self-excludes like the
-# rest, and it runs on the same AUTOCOMMIT connection.
+# Gate workload operations independently of connection setup and periodic health probes.
+# The total above includes those round trips.
 _CALLS_BY_OP_SQL = text(
-    """
+    r"""
     SELECT lower(split_part(btrim(s.query), ' ', 1)) AS op, sum(s.calls) AS calls
     FROM pg_stat_statements s
     WHERE s.query NOT ILIKE '%pg_stat%'
+      AND s.query NOT LIKE '/* outbox listener health */%'
+      AND s.query NOT ILIKE 'WITH RECURSIVE typeinfo_tree(%'
+      AND s.query !~* '^[[:space:]]*select[[:space:]]+(current_setting|set_config)\('
     GROUP BY 1
     """,
 )

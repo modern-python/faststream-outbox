@@ -444,11 +444,7 @@ class OutboxClient(AbstractOutboxClient):
 
     @property
     def engine(self) -> "AsyncEngine":
-        """The underlying ``AsyncEngine``.
-
-        Used by the subscriber loop to open its own long-lived fetch connection and to
-        drive ``LISTEN/NOTIFY``.
-        """
+        """The engine used by subscriber operations and the broker listener."""
         return self._engine
 
     async def insert(
@@ -531,8 +527,7 @@ class OutboxClient(AbstractOutboxClient):
         """Delete *message_id* iff it still holds *acquired_token*. Returns True if deleted.
 
         Issues a single ``DELETE`` on *conn* with no explicit transaction wrapper — the
-        production writer connection is configured ``isolation_level="AUTOCOMMIT"`` by
-        :meth:`OutboxSubscriber._open_worker_resources` so each call is one round-trip.
+        subscriber borrows an autocommit connection for the write.
         The lease guard rides on the ``WHERE acquired_token = …`` clause, not the
         transaction: a slow handler whose lease was reclaimed by a newer fetch finds
         ``rowcount == 0`` and is silently dropped, whether *conn* is in autocommit
@@ -635,8 +630,7 @@ class OutboxClient(AbstractOutboxClient):
         """Release the lease on *message_id* and reschedule it for retry, iff it still holds the lease.
 
         Issues a single ``UPDATE`` on *conn* with no explicit transaction wrapper — the
-        production writer connection is configured ``isolation_level="AUTOCOMMIT"`` by
-        :meth:`OutboxSubscriber._open_worker_resources` so each call is one round-trip.
+        subscriber borrows an autocommit connection for the write.
         ``next_attempt_at`` is computed server-side as ``now() + delay_seconds`` (DB-clock
         anchored) regardless of the transaction context. The lease guard rides on the
         ``WHERE acquired_token = …`` clause, not the transaction wrapping it. See

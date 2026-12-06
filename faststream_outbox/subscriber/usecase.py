@@ -14,10 +14,7 @@ Two async tasks run per subscriber:
   terminal write is filtered by ``acquired_token`` so a row whose lease was
   reclaimed by a newer fetch doesn't get clobbered by the stale handler.
 
-The fetch loop owns a long-lived ``AsyncConnection`` (used for the fetch CTE) and,
-when asyncpg is available, a separate raw asyncpg connection dedicated to LISTEN.
-On any error the connections are closed, the loop backs off, then both are reopened
-in the next iteration.
+Fetch and terminal writes borrow connections from the engine for each operation.
 """
 
 import asyncio
@@ -28,7 +25,7 @@ import random
 import time
 import typing
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping, Sequence
-from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager, suppress
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from itertools import chain
 
 import anyio
@@ -47,17 +44,9 @@ from faststream_outbox.response import OutboxResponse, _OutboxConfigError
 from faststream_outbox.subscriber.config import OutboxSubscriberConfig, OutboxSubscriberSpecificationConfig
 
 
-try:
-    import asyncpg as _asyncpg
-except ImportError:  # pragma: no cover - only without the [asyncpg] extra
-    _asyncpg = None
-
-
 _BACKOFF_EXP_CAP = 30
 _BACKOFF_MAX_SECONDS = 30.0
-# A reconnect loop whose connection stayed healthy at least this long before
-# failing is treated as recovered: the next failure starts a fresh backoff
-# sequence instead of inheriting the lifetime error count (B3).
+
 _BACKOFF_RESET_THRESHOLD_SECONDS = 60.0
 # Fallback drain budget when graceful_timeout is None. None means "unbounded" for
 # ping(), but an unbounded drain lets a single wedged handler hang stop() forever
@@ -68,10 +57,6 @@ _DEFAULT_DRAIN_TIMEOUT_SECONDS = 15.0
 # timeout cannot extend stop() past its budget; on timeout the rows fall back to
 # lease-expiry redelivery (the same fate as any in-flight row on a drain timeout).
 _FLUSH_ON_EXIT_TIMEOUT_SECONDS = 2.0
-
-
-class _StaleWriterError(Exception):
-    """The fetch loop reconnected since this worker opened its writer connection."""
 
 
 @dataclasses.dataclass(slots=True)
@@ -96,17 +81,6 @@ _UNSUPPORTED_PEEK_MSG = (
     "OutboxBroker does not support get_one() / async iteration. "
     "Use `broker.fetch_unprocessed(session=..., queue=...)` for lease-free read access."
 )
-# Periodic probe of the LISTEN connection so silent drops (firewall RST, NAT idle timeout,
-# asyncpg reader-task death) surface as exceptions and the outer loop reconnects. The
-# bounded `wait_for` timeout is load-bearing: an unwrapped SELECT 1 against a half-dead
-# TCP socket can hang on the kernel keepalive default (~2.5h on Linux) before failing.
-_LISTEN_HEALTH_CHECK_INTERVAL = 30.0
-_LISTEN_HEALTH_CHECK_TIMEOUT = 5.0
-# Bound the graceful close of the LISTEN connection on teardown (S1): a graceful
-# close on the same half-dead socket the health probe just detected can block on
-# the kernel keepalive; cap it and fall back to an immediate terminate.
-_LISTEN_CLOSE_TIMEOUT = 5.0
-
 _T = typing.TypeVar("_T")
 
 
@@ -144,14 +118,11 @@ def _render_last_exception(
 
 
 if typing.TYPE_CHECKING:
-    # Type-only handle on the module: `_asyncpg` above is `module | None`, so annotations
-    # must not hang off it (attribute access on the `None` arm is unresolved).
-    import asyncpg
     from faststream._internal.endpoint.publisher import PublisherProto
     from faststream._internal.endpoint.subscriber.call_item import CallsCollection
     from faststream.message import StreamMessage
     from faststream.response.response import Response
-    from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
+    from sqlalchemy.ext.asyncio import AsyncConnection
 
     from faststream_outbox.client import AbstractOutboxClient
     from faststream_outbox.configs import OutboxBrokerConfig
@@ -220,8 +191,6 @@ class OutboxSubscriber(TasksMixin, SubscriberUsecase[OutboxInnerMessage]):
         # from self.running: running must stay True during drain so FastStream's
         # SubscriberUsecase.consume() doesn't early-exit on rows already in _inflight.
         self._stopping: bool = False
-        # Bumped on every fetch-loop error; a worker whose writer predates the bump reconnects.
-        self._fetch_generation: int = 0
 
     @property
     def _client(self) -> "AbstractOutboxClient":
@@ -243,11 +212,6 @@ class OutboxSubscriber(TasksMixin, SubscriberUsecase[OutboxInnerMessage]):
     @functools.cached_property
     def _fetch_tags(self) -> dict[str, typing.Any]:
         return self._base_tags(self._queues[0] if self._queues else "")
-
-    @property
-    def _pooled_connections(self) -> int:
-        """Engine-pool connections held while running: the fetch connection plus one writer per worker."""
-        return 1 + self._config.max_workers
 
     def _base_tags(self, queue: str) -> dict[str, typing.Any]:
         return {"queue": queue, "subscriber": self._call_name}
@@ -356,76 +320,19 @@ class OutboxSubscriber(TasksMixin, SubscriberUsecase[OutboxInnerMessage]):
         if exit_app and (app := self._outer_config.fd_config.context.get("app")):
             app.exit()
 
-    @property
-    def _notify_channel(self) -> str:
-        """LISTEN channel name.
-
-        One channel per outbox table; subscribers ignore queues they don't care
-        about (cheap — wake-up does an empty fetch and goes back to sleep).
-        """
-        return f"outbox_{self._client.table.name}"
+    def _wake_for_notification(self, queue: str | None) -> None:
+        if self.running and (queue is None or queue in self._served_queues):
+            self._notify_event.set()
 
     async def _fetch_loop(self) -> None:
-        """Thin wrapper around :meth:`_run_with_reconnect` for the fetch path."""
-        await self._run_with_reconnect(
-            name="fetch",
-            open_resources=self._open_fetch_resources,
-            inner=self._fetch_inner,
-            halt_on_drain=True,
-            recycle_writers_on_error=True,
-        )
+        await self._run_with_reconnect(name="fetch", inner=self._fetch_inner, halt_on_drain=True)
 
-    @asynccontextmanager
-    async def _open_fetch_resources(
-        self,
-        engine: "AsyncEngine | None",
-    ) -> AsyncGenerator[Mapping[str, object]]:
-        """Yield the kwargs ``_fetch_inner`` needs, owning fetch_conn + listen_conn lifetimes.
-
-        Production path opens a long-lived ``AsyncConnection`` for the fetch CTE and a
-        separate raw asyncpg connection for LISTEN. Test-broker path (``engine is None``)
-        skips both and lets ``_fetch_inner`` fall back to ``client.fetch(...)`` per tick.
-        LISTEN is opened first: its checkout is detached at once, so in a pool sized to
-        exactly ``max_workers + 1`` it never waits behind the fetch connection's slot.
-        """
-        if engine is None:
-            yield {"fetch_conn": None, "listen_conn": None}
-            return
-        listen_conn = await self._open_listen_connection(engine)
-        try:
-            async with engine.connect() as raw_fetch_conn:
-                fetch_conn = await raw_fetch_conn.execution_options(isolation_level="AUTOCOMMIT")
-                yield {"fetch_conn": fetch_conn, "listen_conn": listen_conn}
-        finally:
-            if listen_conn is not None:
-                await self._close_listen_connection(listen_conn)
-
-    async def _fetch_inner(
-        self,
-        *,
-        fetch_conn: "AsyncConnection | None",
-        listen_conn: "asyncpg.Connection | None",
-    ) -> None:
-        """Fetch + adaptive backoff, with NOTIFY-driven wakeup.
-
-        Returns when ``self.running`` goes False, or raises on any DB error so the outer
-        loop can rebuild the connection. Periodically probes ``listen_conn`` with a bounded
-        ``SELECT 1`` so silent disconnects surface as exceptions rather than degrading
-        dispatch latency to ``max_fetch_interval`` for the life of the process.
-        """
+    async def _fetch_inner(self) -> None:
+        """Claim batches with adaptive polling and notification wake-ups."""
         base = self._config.min_fetch_interval
         max_idle = self._config.max_fetch_interval
         idle_count = 0
-        last_listen_check = time.monotonic()
         while self.running and not self._stopping:
-            if listen_conn is not None:
-                now = time.monotonic()
-                if now - last_listen_check >= _LISTEN_HEALTH_CHECK_INTERVAL:
-                    await asyncio.wait_for(
-                        listen_conn.fetchval("SELECT 1"),
-                        timeout=_LISTEN_HEALTH_CHECK_TIMEOUT,
-                    )
-                    last_listen_check = now
             free = self._inflight.maxsize - self._inflight.qsize()
             if free < self._refill_at:
                 await self._wait_for_notify_or_timeout(base)
@@ -435,18 +342,16 @@ class OutboxSubscriber(TasksMixin, SubscriberUsecase[OutboxInnerMessage]):
             async with self._claim_lock:
                 if self._stopping:
                     return
-                # fetch_conn is None only in the test-broker path against FakeOutboxClient
-                # (which ignores conn); the real OutboxClient raises if conn is None. The
-                # AbstractOutboxClient surface admits None so both implementations type-check.
-                rows = await self._bounded(
-                    fetch_conn,
-                    self._client.fetch(
+                async with self._operation_connection() as fetch_conn:
+                    rows = await self._bounded(
                         fetch_conn,
-                        self._queues,
-                        limit=free,
-                        lease_ttl_seconds=self._config.lease_ttl_seconds,
-                    ),
-                )
+                        self._client.fetch(
+                            fetch_conn,
+                            self._queues,
+                            limit=free,
+                            lease_ttl_seconds=self._config.lease_ttl_seconds,
+                        ),
+                    )
                 for row in rows:
                     self._inflight.put_nowait(row)
             # Emit a fetched event per tick (count=0 on idle), tagged by the first
@@ -470,65 +375,6 @@ class OutboxSubscriber(TasksMixin, SubscriberUsecase[OutboxInnerMessage]):
             await asyncio.wait_for(self._notify_event.wait(), timeout=timeout)
         self._notify_event.clear()
 
-    async def _open_listen_connection(self, engine: "AsyncEngine") -> "asyncpg.Connection | None":
-        """Check a connection out of the engine's pool, detach it, and LISTEN on it; ``None`` on failure.
-
-        Detached so the pool never hands it to another checkout. An ``add_listener`` that outlives
-        ``query_timeout`` raises instead, so the fetch loop reconnects rather than polling on a
-        silent socket. The only other query on it is the ``SELECT 1`` probe in ``_fetch_inner`` (P15).
-        """
-        if _asyncpg is None or "asyncpg" not in (engine.url.drivername or ""):
-            return None
-        conn: asyncpg.Connection | None = None
-        listening = False
-        try:
-            pooled = await engine.raw_connection()
-            conn = typing.cast("asyncpg.Connection", pooled.driver_connection)
-            pooled.detach()
-            async with asyncio.timeout(self._config.query_timeout):
-                await conn.add_listener(self._notify_channel, self._on_notify)
-            listening = True
-        except Exception as e:
-            if conn is not None and isinstance(e, TimeoutError):
-                raise
-            self._log(
-                log_level=logging.WARNING,
-                message=f"LISTEN setup failed; falling back to polling: {e!r}",
-                exc_info=e,
-            )
-        finally:
-            if conn is not None and not listening:
-                await self._close_listen_connection(conn)
-        return conn if listening else None
-
-    async def _close_listen_connection(self, listen_conn: "asyncpg.Connection") -> None:
-        """Close the raw LISTEN connection without letting teardown wedge the fetch loop (S1).
-
-        A graceful ``close()`` on a half-dead socket can block on the kernel keepalive
-        (the same socket the bounded health probe may have just flagged). Cap the graceful
-        close, then fall back to ``terminate()`` (immediate, no network round-trip). Both
-        are best-effort — teardown must never raise.
-        """
-        try:
-            await asyncio.wait_for(listen_conn.close(), timeout=_LISTEN_CLOSE_TIMEOUT)
-        except Exception:  # noqa: BLE001  (includes TimeoutError) — fall back to a hard terminate
-            with suppress(Exception):
-                listen_conn.terminate()
-
-    def _on_notify(self, *args: object) -> None:
-        """Asyncpg notification callback: ``(connection, pid, channel, payload)``.
-
-        The payload is the publisher's queue name (``pg_notify('outbox_<table>', queue)``).
-        We only wake for queues this subscriber serves — on a busy multi-queue table that
-        avoids a cross-queue wakeup storm (every queue's NOTIFY waking every subscriber).
-        If the payload shape is unexpected, wake conservatively rather than risk a missed
-        delivery (P14). Setting an ``asyncio.Event`` from the asyncpg reader task is safe —
-        it runs on the same event loop.
-        """
-        payload = args[3] if len(args) >= 4 else None  # noqa: PLR2004
-        if payload is None or payload in self._served_queues:
-            self._notify_event.set()
-
     async def _bounded(self, conn: "AsyncConnection | None", statement: Awaitable[_T]) -> _T:
         """Cap a fetch/terminal write at ``query_timeout`` so a silently dropped socket raises.
 
@@ -544,87 +390,43 @@ class OutboxSubscriber(TasksMixin, SubscriberUsecase[OutboxInnerMessage]):
             raise
 
     async def _worker_loop(self) -> None:
-        """Thin wrapper around :meth:`_run_with_reconnect` for the worker path."""
-        await self._run_with_reconnect(
-            name="worker",
-            open_resources=self._open_worker_resources,
-            inner=self._worker_inner,
-        )
+        await self._run_with_reconnect(name="worker", inner=self._worker_inner)
 
     @asynccontextmanager
-    async def _open_worker_resources(
-        self,
-        engine: "AsyncEngine | None",
-    ) -> AsyncGenerator[Mapping[str, object]]:
-        """Yield ``writer_conn`` for ``_worker_inner``, owning its lifetime across all flushes.
-
-        One long-lived ``AsyncConnection`` per outer reconnect cycle — every terminal/retry
-        write reuses it, so a drain of N rows costs O(workers) pool checkouts, not O(rows).
-        Test-broker path (``engine is None``) yields ``None`` and the worker takes the
-        one-shot client-wrapper path.
-        """
-        if engine is None:
-            yield {"writer_conn": None}
+    async def _operation_connection(
+        self, existing: "AsyncConnection | None" = None
+    ) -> AsyncGenerator["AsyncConnection | None"]:
+        """Borrow an autocommit connection for one operation, or use the caller's connection."""
+        if existing is not None:
+            yield existing
             return
-        async with engine.connect() as writer_conn:
-            # Each terminal/retry write is a single statement; the explicit per-row
-            # BEGIN/COMMIT in delete_with_lease / mark_pending_with_lease would add
-            # two Postgres round-trips per row with no benefit. Autocommit collapses
-            # the per-row cost to one round-trip; the lease guard rides on the WHERE
-            # clause, not the transaction wrapping it.
-            autocommit_conn = await writer_conn.execution_options(isolation_level="AUTOCOMMIT")
-            yield {"writer_conn": autocommit_conn}
+        engine = self._client.engine
+        if engine is None:
+            yield None
+            return
+        async with AsyncExitStack() as stack:
+            async with asyncio.timeout(self._config.query_timeout):
+                conn = await stack.enter_async_context(engine.connect())
+                conn = await conn.execution_options(isolation_level="AUTOCOMMIT")
+            yield conn
 
     async def _run_with_reconnect(
         self,
         *,
         name: str,
-        open_resources: Callable[["AsyncEngine | None"], AbstractAsyncContextManager[Mapping[str, object]]],
-        inner: Callable[..., Awaitable[None]],
+        inner: Callable[[], Awaitable[None]],
         halt_on_drain: bool = False,
-        recycle_writers_on_error: bool = False,
     ) -> None:
-        """Reconnect-with-backoff scaffold shared by ``_fetch_loop`` and ``_worker_loop``.
-
-        Reads the client lazily inside the loop (the test broker patches it in/out via
-        ``mock.patch``, so it can be ``None`` after teardown — returning cleanly avoids
-        leaking a pending coroutine via FastStream's task supervisor). On any exception
-        from ``inner`` or resource open/close, logs, backs off (exponential with jitter,
-        capped at ``_BACKOFF_MAX_SECONDS``), and reopens.
-        """
+        """Restart a failed fetch or worker loop with exponential backoff."""
         error_attempt = 0
-        # The fetch loop passes halt_on_drain=True so stop()'s _stopping flag breaks
-        # this loop instead of re-entering _fetch_inner (which returns immediately on
-        # _stopping) in a tight connect/close churn — a production reconnect storm and
-        # an event-loop-starving livelock under the test broker (B1). The worker loop
-        # keeps running through drain to flush in-flight rows.
         while self.running and not (halt_on_drain and self._stopping):
-            client = self._outer_config.client
-            if client is None:
+            if self._outer_config.client is None:
                 return
-            # F1-06: measure "healthy duration" from a *live* connection, not from before
-            # open_resources — a slow pool checkout that blocks then fails would otherwise
-            # count as healthy and reset the backoff, defeating escalation under a storm.
-            # started stays None if open itself fails, so that path does not reset.
-            started: float | None = None
+            started = time.monotonic()
             try:
-                async with open_resources(client.engine) as kwargs:
-                    started = time.monotonic()
-                    await inner(**kwargs)
-            except _StaleWriterError:
-                self._log(
-                    log_level=logging.INFO,
-                    message=f"Outbox {name} loop reconnecting: the fetch loop lost its connection",
-                )
+                await inner()
             except Exception as e:  # noqa: BLE001
-                if recycle_writers_on_error:
-                    self._fetch_generation += 1
-                # Reset the backoff counter when the connection was healthy for a
-                # sustained window before failing — otherwise the lifetime error count
-                # accrues and every transient blip after the first handful costs the
-                # full capped delay, while min(..., cap) annihilates the jitter and
-                # synchronizes a reconnect herd (B3).
-                if started is not None and time.monotonic() - started >= _BACKOFF_RESET_THRESHOLD_SECONDS:
+                if time.monotonic() - started >= _BACKOFF_RESET_THRESHOLD_SECONDS:
                     error_attempt = 0
                 self._log(
                     log_level=logging.ERROR,
@@ -634,7 +436,7 @@ class OutboxSubscriber(TasksMixin, SubscriberUsecase[OutboxInnerMessage]):
                 error_attempt = min(error_attempt + 1, _BACKOFF_EXP_CAP)
                 await anyio.sleep(_compute_backoff(error_attempt, _BACKOFF_MAX_SECONDS))
 
-    async def _worker_inner(self, *, writer_conn: "AsyncConnection | None") -> None:
+    async def _worker_inner(self, *, writer_conn: "AsyncConnection | None" = None) -> None:
         """Pull rows, dispatch each, and flush the batched-delete buffer when full or idle.
 
         ``task_done`` is called here for inline/skipped rows and inside ``_flush_buffer`` for
@@ -642,7 +444,6 @@ class OutboxSubscriber(TasksMixin, SubscriberUsecase[OutboxInnerMessage]):
         actual delete, not merely for dispatch.
         """
         buffer: list[_PendingFlush] = []
-        generation = self._fetch_generation
         batch_size = self._config.terminal_flush_batch_size
         max_buffer_age = self._config.lease_ttl_seconds / 2
         try:
@@ -655,12 +456,6 @@ class OutboxSubscriber(TasksMixin, SubscriberUsecase[OutboxInnerMessage]):
                         row = await self._inflight.get()
                 else:
                     row = await self._inflight.get()
-                if writer_conn is not None and self._fetch_generation != generation:
-                    self._inflight.put_nowait(row)
-                    self._inflight.task_done()
-                    await self._flush_buffer(buffer, writer_conn=writer_conn)
-                    await writer_conn.invalidate()
-                    raise _StaleWriterError
                 if self._inflight.maxsize - self._inflight.qsize() >= self._refill_at:
                     self._notify_event.set()
                 buffered = False
@@ -669,7 +464,7 @@ class OutboxSubscriber(TasksMixin, SubscriberUsecase[OutboxInnerMessage]):
                 except _OutboxConfigError as e:
                     # P18: a config error (e.g. OutboxResponse + foreign publisher) is not a
                     # connection failure. Letting it propagate to _run_with_reconnect would tear
-                    # down the writer connection and back off (up to 30s), throttling unrelated
+                    # down the worker loop and back off (up to 30s), throttling unrelated
                     # rows. dispatch_one already wrote the recorded outcome, so the retry
                     # strategy applies; log it and continue until the configuration is fixed.
                     self._log(
@@ -689,7 +484,7 @@ class OutboxSubscriber(TasksMixin, SubscriberUsecase[OutboxInnerMessage]):
             # on a drain timeout (a graceful stop empties the buffer via the idle flush
             # before join() returns), and on a mid-operation inline retry/DLQ flush error
             # while the buffer already holds batched rows (the error propagates here and
-            # the outer loop rebuilds the connection). asyncio.timeout caps a wedged DELETE
+            # the outer loop retries). asyncio.timeout caps a wedged DELETE
             # so cancellation can't hang stop(); TimeoutError (and any flush error) is
             # suppressed and the rows fall back to lease-expiry redelivery.
             if buffer:
@@ -711,12 +506,8 @@ class OutboxSubscriber(TasksMixin, SubscriberUsecase[OutboxInnerMessage]):
         test-broker idiom (``TestKafkaBroker`` / ``TestRabbitBroker``). The caller is
         responsible for having acquired the row's lease before invoking this.
 
-        Handler exceptions are logged and swallowed. Terminal-write (flush) exceptions
-        propagate when *writer_conn* is not None so :meth:`_worker_loop` can close &
-        rebuild the cached connection — a poisoned writer connection would otherwise keep
-        failing on every row. When *writer_conn* is None (test broker / one-shot dispatch),
-        flush exceptions are swallowed like the legacy behavior since there's no shared
-        connection to rebuild.
+        Handler exceptions are logged and swallowed. Production write failures propagate
+        to the worker loop for backoff. Synchronous fake dispatch logs and swallows them.
 
         Returns True iff the row was buffered for batched flush (its ``task_done``/metric
         are deferred to :meth:`_flush_buffer`); False when handled inline (flushed here, or
@@ -827,24 +618,13 @@ class OutboxSubscriber(TasksMixin, SubscriberUsecase[OutboxInnerMessage]):
         terminal: bool,
         writer_conn: "AsyncConnection | None",
     ) -> bool:
-        """Run the terminal/retry write, propagating errors only when ``writer_conn`` is set.
-
-        Returns True iff the write landed (rowcount > 0). False means the lease was lost
-        (a newer fetch reclaimed the row) or — on the test-broker path — the flush raised
-        and was swallowed; either way the caller must NOT emit an acked/nacked metric (P17).
-
-        When ``writer_conn`` is None (test broker / sync dispatch), flush errors are logged
-        and swallowed — there's no shared connection to rebuild and the legacy test-broker
-        contract is "publish never raises from a flush failure". When ``writer_conn`` is
-        set, flush errors propagate so :meth:`_worker_loop` can close the poisoned
-        connection and reopen a fresh one.
-        """
+        """Write an outcome and report whether it landed under the current lease."""
         flush = self._flush_terminal if terminal else self._flush_retry
         try:
             return await flush(row, writer_conn=writer_conn)
         except BaseException as e:
             self._emit_dispatch_abandoned(row)
-            if writer_conn is not None or not isinstance(e, Exception):
+            if not isinstance(e, Exception) or writer_conn is not None or self._client.engine is not None:
                 raise
             self._log(
                 log_level=logging.ERROR,
@@ -885,14 +665,15 @@ class OutboxSubscriber(TasksMixin, SubscriberUsecase[OutboxInnerMessage]):
 
         On DB error OR cancellation (the bounded exit-flush timeout), task_done every buffered
         row (so ``_inflight.join()`` can't hang), clear the buffer, and re-raise so
-        ``_worker_loop`` rebuilds the connection; the undeleted rows keep their leases and
+        ``_worker_loop`` backs off; the undeleted rows keep their leases and
         redeliver via lease expiry.
         """
         if not buffer:
             return
         pairs = [(p.row.id, p.row.acquired_token) for p in buffer if p.row.acquired_token is not None]
         try:
-            deleted = await self._bounded(writer_conn, self._client.delete_batch_with_lease(writer_conn, pairs))
+            async with self._operation_connection(writer_conn) as conn:
+                deleted = await self._bounded(conn, self._client.delete_batch_with_lease(conn, pairs))
         except BaseException:  # incl. CancelledError from the exit-flush timeout: balance task_done before re-raising
             for pending in buffer:
                 self._emit_dispatch_abandoned(pending.row)
@@ -974,10 +755,11 @@ class OutboxSubscriber(TasksMixin, SubscriberUsecase[OutboxInnerMessage]):
                     self._outer_config.last_exception_renderer,
                 ),
             }
-        deleted = await self._bounded(
-            writer_conn,
-            self._client.delete_with_lease(writer_conn, row.id, row.acquired_token, dlq_payload=dlq_payload),
-        )
+        async with self._operation_connection(writer_conn) as conn:
+            deleted = await self._bounded(
+                conn,
+                self._client.delete_with_lease(conn, row.id, row.acquired_token, dlq_payload=dlq_payload),
+            )
         if not deleted:
             self._emit_lease_lost(row, phase="terminal")
             return False
@@ -1005,18 +787,19 @@ class OutboxSubscriber(TasksMixin, SubscriberUsecase[OutboxInnerMessage]):
         # P19: first_attempt_at / last_attempt_at are the worker's clock; next_attempt_at
         # is computed server-side (now() + delay) inside mark_pending_with_lease, so the
         # reschedule time stays clock-skew-immune even though these audit timestamps don't.
-        updated = await self._bounded(
-            writer_conn,
-            self._client.mark_pending_with_lease(
-                writer_conn,
-                row.id,
-                row.acquired_token,
-                delay_seconds=row.pending_delay_seconds,
-                attempts_count=row.attempts_count,
-                first_attempt_at=row.first_attempt_at,  # ty: ignore[invalid-argument-type]
-                last_attempt_at=row.last_attempt_at,  # ty: ignore[invalid-argument-type]
-            ),
-        )
+        async with self._operation_connection(writer_conn) as conn:
+            updated = await self._bounded(
+                conn,
+                self._client.mark_pending_with_lease(
+                    conn,
+                    row.id,
+                    row.acquired_token,
+                    delay_seconds=row.pending_delay_seconds,
+                    attempts_count=row.attempts_count,
+                    first_attempt_at=row.first_attempt_at,  # ty: ignore[invalid-argument-type]
+                    last_attempt_at=row.last_attempt_at,  # ty: ignore[invalid-argument-type]
+                ),
+            )
         if not updated:
             self._emit_lease_lost(row, phase="retry")
             return False

@@ -6,17 +6,12 @@ story.
 
 ## Sizing
 
-- [ ] Engine pool ≥ `Σ subs × (max_workers + 1)`. Every
-  subscriber holds `max_workers + 1` SQLAlchemy pool connections (one
-  writer per worker + one fetch) plus one connection for `LISTEN`,
-  which is detached from the pool once it is open. With a fixed-size
-  pool, `broker.start()` raises below this number; budget extra
-  connections for the application's own sessions on top. Sub-budget formula in [Subscriber § Connection
+- [ ] Size the engine pool for concurrent outbox SQL, probes, lag sampling,
+  and application transactions. See [Subscriber § Connection
   budget](../usage/subscriber.md#connection-budget).
-- [ ] Postgres `max_connections` ≥ `replicas × Σ subs × (max_workers + 2)`.
-  That covers `max_workers + 1` pool connections plus the detached `LISTEN`
-  connection per subscriber. The formula is per-process, and rolling deploys
-  multiply it. If it is too low, pods refuse with `FATAL: too many connections`.
+- [ ] Budget PostgreSQL connections for pool capacity across replicas and one
+  detached listener per asyncpg broker. Include other database clients and
+  overlapping replicas during rollouts.
 
 ## Subscribers
 

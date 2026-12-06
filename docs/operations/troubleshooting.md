@@ -10,8 +10,7 @@ owns the underlying design.
 | [Outbox row count grows + `lease_lost` spike](#outbox-row-count-grows-lease_lost-spike) | DLQ CTE failing (DLQ schema drift) |
 | [Outbox row count grows, no `lease_lost`](#outbox-row-count-grows-no-lease_lost) | Fetch loop not running, or rows future-dated |
 | [Idle dispatch latency > `max_fetch_interval`](#idle-dispatch-latency-max_fetch_interval) | LISTEN setup failed, so the subscriber falls back to polling |
-| [`broker.start()` raises "Outbox subscribers need N pooled connections"](#subscriber-blocks-at-brokerstart) | Engine pool smaller than the subscribers hold |
-| [Subscriber dispatch never starts; rows pile up](#subscriber-blocks-at-brokerstart) | Pool fits the subscribers, but the application's sessions take the rest |
+| [Subscriber dispatch never starts; rows pile up](#subscriber-blocks-at-brokerstart) | Engine pool is saturated by concurrent database work |
 | [Duplicate handler invocations](#duplicate-handler-invocations) | Lease expired before handler returned, or handler not idempotent |
 | [Rolling deploy leaks rows](#rolling-deploy-leaks-rows) | `graceful_timeout` < handler P99, or k8s grace too short |
 | [`activate_in` / `activate_at` fires immediately in tests](#activate_in-activate_at-fires-immediately-in-tests) | `TestOutboxBroker(run_loops=False)` ignores scheduling |
@@ -108,22 +107,12 @@ Rows arrive but take up to `max_fetch_interval` (default 10 s) to
 dispatch, even though no other rows are in flight. NOTIFY should cut the
 idle wait short to about 10 ms.
 
-The likely cause is a `LISTEN` setup failure at subscriber start. The
-connection that owns `LISTEN outbox_<table>` is checked out from the
-engine's pool and detached, so it is separate from the fetch connection.
-Common failure modes are a missing asyncpg driver (no `[asyncpg]` extra),
-an engine URL that is not asyncpg, a pool the application's own sessions
-have exhausted, and a Postgres user without `LISTEN` permission.
-
-A connection or permission failure (the pool checkout or `add_listener`
-raising, or `add_listener` not answering within `query_timeout_seconds`) logs a WARNING once at startup noting the NOTIFY fallback to
-polling. A missing asyncpg driver or a non-asyncpg engine URL falls back
-silently, with no log line. In that case, check that the engine URL's
-`drivername` is `postgresql+asyncpg` and that the `[asyncpg]` extra is
-installed.
-
-To fix it, install the `[asyncpg]` extra, use an asyncpg-driven engine
-URL (`postgresql+asyncpg://...`), and restart the subscriber.
+The broker's `LISTEN outbox_<table>` connection is checked out from the
+engine's pool and detached. A connection or LISTEN error logs a warning while
+subscribers continue polling and the broker retries. Engines using other
+drivers use polling. For notification wake-ups, check that the engine uses
+`postgresql+asyncpg`, that the `[asyncpg]` extra is installed, and that a
+connection is available for the broker listener.
 
 See [Installation § Optional extras
 ](../introduction/installation.md#optional-extras) and [How it works §
@@ -131,31 +120,15 @@ Fetch loop](../introduction/how-it-works.md#subscriber-two-async-loops).
 
 ## Subscriber dispatch never starts; rows pile up { #subscriber-blocks-at-brokerstart }
 
-Each subscriber holds `max_workers + 1` pool connections for as long as it
-runs, and the default pool is `pool_size=5, max_overflow=10`. A handful of
-single-worker subscribers fits; a fleet of high-`max_workers` subscribers
-does not.
+If rows are published and the fetch and worker loops log repeated checkout
+timeouts, inspect pool usage across outbox operations and application
+transactions. The loops back off and retry, and readiness and lag sampling
+can time out while the pool is saturated.
 
-With a fixed-size pool, `broker.start()` (or the FastAPI `include_router`
-lifespan) checks this first and raises `RuntimeError: Outbox subscribers
-need N pooled connections ...`, naming the number required and what the
-pool allows.
-
-If startup succeeds but rows are published and never dispatched, and the
-subscriber's loops emit repeating reconnect ERROR logs, the pool fits the
-subscribers but the application's own sessions are taking the remaining
-connections. The fetch and worker loops can't check out a connection, so
-each cycle errors and backs off.
-
-To confirm, compute `Σ subs × (max_workers + 1)` from your subscriber
-registrations, add the connections your application's sessions use at
-peak, and compare it to `pool_size + max_overflow`.
-
-To fix it, raise `pool_size` / `max_overflow` on the engine, or lower
-`max_workers` per subscriber. Also confirm that Postgres has
-`max_connections ≥ replicas × Σ subs × (max_workers + 2)` (the pool's
-`max_workers + 1` plus the raw `LISTEN` connection). Rolling deploys
-multiply the demand.
+Check for long-running transactions and compare peak concurrent demand to
+`pool_size + max_overflow`. Tune the pool or the number of workers as needed.
+When increasing pool capacity, account for the PostgreSQL connection limits
+across replicas, including a detached listener per asyncpg broker.
 
 See [Subscriber § Connection
 budget](../usage/subscriber.md#connection-budget) and [Production

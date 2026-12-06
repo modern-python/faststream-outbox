@@ -14,6 +14,7 @@ import asyncpg
 import pytest
 from faststream import BaseMiddleware, Context, Depends
 from faststream.kafka import KafkaBroker, TestKafkaBroker
+from prometheus_client import CollectorRegistry
 from sqlalchemy import MetaData, Table, case, event, func, insert, literal, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
@@ -31,6 +32,7 @@ from faststream_outbox.annotations import OutboxMessage as AnnotatedOutboxMessag
 from faststream_outbox.client import OutboxClient
 from faststream_outbox.envelope import _encode_payload as encode_payload
 from faststream_outbox.message import OutboxInnerMessage
+from faststream_outbox.metrics.prometheus import PrometheusRecorder
 from faststream_outbox.publisher.fake import OutboxFakePublisher
 
 
@@ -282,7 +284,7 @@ async def test_fetch_skips_rows_locked_by_another_transaction(pg_engine, outbox_
 async def test_writer_connection_autocommit_round_trip(pg_engine: AsyncEngine, outbox_table: Table) -> None:
     """Autocommit-configured writer conn runs ``delete_with_lease`` end-to-end against real Postgres.
 
-    The connection is configured exactly the way ``_open_worker_resources`` configures the
+    The connection is configured exactly the way the subscriber configures the
     worker writer (``isolation_level="AUTOCOMMIT"``); ``delete_with_lease`` runs with no
     outer ``conn.begin()`` and the write commits on its own — proves the autocommit setup
     is valid on the asyncpg dialect.
@@ -822,9 +824,12 @@ async def test_listen_connection_uses_engine_async_creator(pg_engine, outbox_tab
     assert received == [{"order_id": 1}]
 
 
-async def test_listen_connection_fits_a_pool_sized_to_the_budget(pg_engine, outbox_table) -> None:
-    """With pool_size exactly max_workers + 1, LISTEN still gets a connection and NOTIFY wakes the subscriber."""
-    engine = create_async_engine(pg_engine.url, pool_size=3, max_overflow=0, pool_timeout=1)
+async def test_subscriber_and_listener_share_a_one_slot_pool(pg_engine, outbox_table) -> None:
+    """Two workers can consume and use NOTIFY with a one-slot pool.
+
+    Permanently checking out one connection per worker and one for fetch would prevent startup.
+    """
+    engine = create_async_engine(pg_engine.url, pool_size=1, max_overflow=0, pool_timeout=1)
     received: list[dict] = []
     broker = OutboxBroker(engine, outbox_table=outbox_table)
 
@@ -844,22 +849,28 @@ async def test_listen_connection_fits_a_pool_sized_to_the_budget(pg_engine, outb
     assert received == [{"order_id": 1}]
 
 
-async def test_listen_connection_uses_engine_connect_args(pg_engine, outbox_table) -> None:
-    """LISTEN connects through the engine, so connect_args such as server_settings reach it."""
+async def test_subscribers_share_listener_with_engine_connect_args(pg_engine, outbox_table) -> None:
+    """Two subscribers share one listener and both wake on their queues' notifications.
+
+    Opening LISTEN per subscriber creates two PostgreSQL sessions; losing fan-out leaves a queue asleep.
+    """
     app_name = f"outbox-listen-{uuid.uuid4().hex[:8]}"
     engine = create_async_engine(pg_engine.url, connect_args={"server_settings": {"application_name": app_name}})
     received: list[dict] = []
     broker = OutboxBroker(engine, outbox_table=outbox_table)
 
-    @broker.subscriber("orders", min_fetch_interval=0.05, max_fetch_interval=0.2)
+    @broker.subscriber("orders", min_fetch_interval=10, max_fetch_interval=10)
+    @broker.subscriber("payments", min_fetch_interval=10, max_fetch_interval=10)
     async def handle(body: dict) -> None:
         received.append(body)
 
     try:
         async with broker:
+            await asyncio.sleep(0.5)
             async with async_sessionmaker(engine)() as session, session.begin():
                 await broker.publish({"order_id": 1}, queue="orders", session=session)
-            await _wait_until(lambda: received, timeout=3.0)
+                await broker.publish({"order_id": 2}, queue="payments", session=session)
+            await _wait_until(lambda: len(received) == 2, timeout=3.0)
             async with pg_engine.connect() as conn:
                 listening = await conn.scalar(
                     text(
@@ -872,37 +883,6 @@ async def test_listen_connection_uses_engine_connect_args(pg_engine, outbox_tabl
         await engine.dispose()
 
     assert listening == 1
-
-
-async def test_fetch_uses_persistent_connection(pg_engine, outbox_table) -> None:
-    """Every fetch must land on the same backend pid — proves the connection is reused."""
-    broker = OutboxBroker(pg_engine, outbox_table=outbox_table)
-    received: list[dict] = []
-    fetch_pids: list[int] = []
-    original_fetch = OutboxClient.fetch
-
-    async def tracking_fetch(self, conn, queues, *, limit, lease_ttl_seconds):
-        # Read the backend pid synchronously off the underlying asyncpg
-        # connection. No await before the append means broker-shutdown
-        # cancellation can't interrupt the probe mid-flight, so coverage
-        # on this wrapper is deterministic across runners.
-        fetch_pids.append(conn.sync_connection.connection.driver_connection.get_server_pid())
-        return await original_fetch(self, conn, queues, limit=limit, lease_ttl_seconds=lease_ttl_seconds)
-
-    @broker.subscriber("orders", min_fetch_interval=0.01, max_fetch_interval=0.05)
-    async def handle(body: dict) -> None:
-        received.append(body)
-
-    session_factory = async_sessionmaker(pg_engine, expire_on_commit=False)
-    with mock.patch.object(OutboxClient, "fetch", tracking_fetch):
-        async with broker:
-            for i in range(5):
-                async with session_factory() as session, session.begin():
-                    await broker.publish({"i": i}, queue="orders", session=session)
-            await _wait_until(lambda: len(received) == 5, timeout=5.0)
-
-    assert len(fetch_pids) >= 3, f"fetch should run multiple times, got {len(fetch_pids)}"
-    assert len(set(fetch_pids)) == 1, f"persistent connection should hold one pid, saw {set(fetch_pids)}"
 
 
 async def test_hung_fetch_times_out_and_fetch_loop_reconnects(pg_engine, outbox_table) -> None:
@@ -977,73 +957,6 @@ async def test_query_timeout_bounds_hung_fetch_below_lease_ttl(pg_engine, outbox
             await _wait_until(lambda: received, timeout=10.0)
 
     assert received == [{"order_id": 1}]
-
-
-async def test_worker_recycles_writer_connection_after_fetch_loop_reconnects(pg_engine, outbox_table) -> None:
-    """After the fetch loop loses its connection, the worker must not write on its own stale one.
-
-    A silently dropped primary leaves the idle writer connection dead too; reusing it costs a
-    second ``query_timeout_seconds`` before the first post-failover row can be acknowledged.
-    """
-    received: list[dict] = []
-    delete_pids: list[int] = []
-    hang_next_fetch: list[bool] = []
-    broker = OutboxBroker(pg_engine, outbox_table=outbox_table, graceful_timeout=2.0)
-    original_fetch = OutboxClient.fetch
-    original_delete = OutboxClient.delete_with_lease
-
-    async def hang_on_demand(
-        self: OutboxClient,
-        conn: AsyncConnection | None,
-        queues: Sequence[str],
-        *,
-        limit: int,
-        lease_ttl_seconds: float,
-    ) -> list[OutboxInnerMessage]:
-        if hang_next_fetch:
-            hang_next_fetch.clear()
-            await asyncio.Event().wait()
-        return await original_fetch(self, conn, queues, limit=limit, lease_ttl_seconds=lease_ttl_seconds)
-
-    async def record_pid(
-        self: OutboxClient,
-        conn: AsyncConnection | None,
-        row_id: int,
-        token: uuid.UUID,
-        *,
-        dlq_payload: Mapping[str, Any] | None = None,
-    ) -> bool:
-        assert conn is not None
-        delete_pids.append((await conn.exec_driver_sql("SELECT pg_backend_pid()")).scalar_one())
-        return await original_delete(self, conn, row_id, token, dlq_payload=dlq_payload)
-
-    @broker.subscriber(
-        "orders",
-        min_fetch_interval=0.05,
-        max_fetch_interval=0.2,
-        lease_ttl_seconds=30.0,
-        query_timeout_seconds=0.5,
-    )
-    async def handle(body: dict) -> None:
-        received.append(body)
-
-    session_factory = async_sessionmaker(pg_engine, expire_on_commit=False)
-    with (
-        mock.patch.object(OutboxClient, "fetch", hang_on_demand),
-        mock.patch.object(OutboxClient, "delete_with_lease", record_pid),
-    ):
-        async with broker:
-            async with session_factory() as session, session.begin():
-                await broker.publish({"order_id": 1}, queue="orders", session=session)
-            await _wait_until(lambda: len(delete_pids) == 1, timeout=5.0)
-            hang_next_fetch.append(True)
-            await _wait_until(lambda: not hang_next_fetch, timeout=5.0)
-            async with session_factory() as session, session.begin():
-                await broker.publish({"order_id": 2}, queue="orders", session=session)
-            await _wait_until(lambda: len(delete_pids) == 2, timeout=10.0)
-
-    assert received == [{"order_id": 1}, {"order_id": 2}]
-    assert delete_pids[0] != delete_pids[1]
 
 
 async def test_hung_terminal_write_times_out_and_worker_reconnects(pg_engine, outbox_table) -> None:
@@ -1632,21 +1545,99 @@ async def test_fetch_unprocessed_reads_uncommitted_writes_in_same_session(pg_eng
         assert rows[0].queue == "orders"
 
 
-async def test_terminal_writes_reuse_writer_conn_under_load(pg_engine, outbox_table) -> None:
-    """M3 — per-worker cached writer conn drains N rows without N pool checkouts.
+async def test_idle_subscribers_leave_pool_available(pg_engine: AsyncEngine, outbox_table: Table) -> None:
+    """Five idle subscribers leave room for readiness and application transactions.
 
-    A drain of N rows must trigger O(workers) pool checkouts during the steady-state
-    drain, not one per row (the pre-M3 behavior). With ``max_workers=1`` and one fetch
-    loop, the broker holds exactly two connections during the drain: one fetch conn
-    and one cached writer conn. We count checkouts via SQLAlchemy's ``checkout`` event
-    on ``pg_engine.sync_engine`` — ``AsyncEngine.connect`` itself is read-only and
-    can't be patched directly.
+    Keeping a checkout per fetch loop and worker exhausts the ten-slot pool.
+    """
+    engine = create_async_engine(pg_engine.url, pool_size=5, max_overflow=5, pool_timeout=0.5)
+    fetched: set[str] = set()
+    delivered: list[str] = []
+    attempts: dict[str, int] = {}
+    registry = CollectorRegistry()
+
+    class Recorder(PrometheusRecorder):
+        def __call__(self, event: str, tags: Mapping[str, Any]) -> None:
+            super().__call__(event, tags)
+            if event == "fetched":
+                fetched.add(tags["queue"])
+
+    async def handle(body: dict) -> None:
+        async with engine.begin() as conn:
+            assert await conn.scalar(select(literal(1))) == 1
+        queue = body["queue"]
+        attempts[queue] = attempts.get(queue, 0) + 1
+        if queue == "queue_0" and attempts[queue] == 1:
+            msg = "transient handler failure"
+            raise RuntimeError(msg)
+        delivered.append(queue)
+
+    try:
+        recorder = Recorder(registry=registry, queue_lag_interval_seconds=0.1)
+        broker = OutboxBroker(engine, outbox_table=outbox_table, metrics_recorder=recorder)
+        queues = [f"queue_{i}" for i in range(5)]
+        for queue in queues:
+            broker.subscriber(
+                queue,
+                min_fetch_interval=0.05,
+                max_fetch_interval=0.2,
+                retry_strategy=ConstantRetry(delay_seconds=0.05, max_attempts=2),
+            )(handle)
+
+        async with broker:
+            await _wait_until(lambda: fetched == set(queues))
+            assert await broker.ping(timeout=1)
+
+            def lag_timestamp() -> float:
+                return (
+                    registry.get_sample_value(
+                        "faststream_outbox_queue_lag_last_success_timestamp_seconds",
+                        {"table": outbox_table.fullname, "queue": queues[-1]},
+                    )
+                    or 0
+                )
+
+            first_sample = lag_timestamp()
+            await _wait_until(lambda: lag_timestamp() > first_sample, timeout=1)
+            async with engine.begin() as conn:
+                assert await conn.scalar(select(literal(1))) == 1
+                for queue in queues:
+                    await broker.publish({"queue": queue}, queue=queue, session=conn)
+            await _wait_until(lambda: len(delivered) == len(queues))
+
+        assert sorted(delivered) == queues
+        assert attempts == {queue: 2 if queue == "queue_0" else 1 for queue in queues}
+        assert await _row_count(engine, outbox_table) == 0
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.parametrize(
+    ("fetch_batch_size", "expected_deletes"),
+    [(None, 3), (10, 5)],
+    ids=["automatic-claim-size", "explicit-claim-size"],
+)
+async def test_terminal_flush_batches_limit_pool_checkouts(
+    pg_engine,
+    outbox_table,
+    fetch_batch_size: int | None,
+    expected_deletes: int,
+) -> None:
+    """A 48-row drain can fill configured 16-row write batches with automatic claim sizing.
+
+    A ten-row limit leaves batches underfilled; an explicit ten-row limit must still be honored.
     """
     broker = OutboxBroker(pg_engine, outbox_table=outbox_table)
-    n_rows = 50
+    n_rows = 48
     received: list[int] = []
 
-    @broker.subscriber("orders", min_fetch_interval=0.02, max_fetch_interval=0.1)
+    @broker.subscriber(
+        "orders",
+        fetch_batch_size=fetch_batch_size,
+        terminal_flush_batch_size=16,
+        min_fetch_interval=0.02,
+        max_fetch_interval=0.1,
+    )
     async def handle(body: dict) -> None:
         received.append(body["i"])
 
@@ -1658,51 +1649,39 @@ async def test_terminal_writes_reuse_writer_conn_under_load(pg_engine, outbox_ta
             await session.execute(insert(outbox_table).values(queue="orders", payload=payload, headers=headers))
 
     checkouts: list[None] = []
+    deletes: list[None] = []
 
     def _on_checkout(*_args: object) -> None:
         checkouts.append(None)
 
-    # Attach BEFORE entering the broker so the initial fetch + writer conn checkouts
-    # register and the listener body executes — otherwise M3 works so well there are
-    # zero checkouts during the drain.
+    def _on_statement(_conn, _cursor, statement: str, _params, _context, _executemany) -> None:
+        if statement.startswith("DELETE FROM"):
+            deletes.append(None)
+
+    event.listen(pg_engine.sync_engine, "before_cursor_execute", _on_statement)
     event.listen(pg_engine.sync_engine, "checkout", _on_checkout)
     try:
         async with broker:
-            # Pre-M3: ~50+ checkouts (one per terminal DELETE). Post-M3: writer holds
-            # a single conn across all rows, so total checkouts ~= 1 fetch + 1 writer +
-            # a small constant of health-probe / NOTIFY churn.
             await _wait_until(lambda: len(received) == n_rows, timeout=15.0)
-            # Brief settle so any in-flight terminal DELETE finishes before shutdown.
-            await asyncio.sleep(0.2)
     finally:
         event.remove(pg_engine.sync_engine, "checkout", _on_checkout)
+        event.remove(pg_engine.sync_engine, "before_cursor_execute", _on_statement)
 
     # Fetch CTE has no secondary sort key (L2), so rows with identical next_attempt_at
     # claim in non-deterministic order — assert the set, not the sequence.
     assert sorted(received) == list(range(n_rows))
     assert await _row_count(pg_engine, outbox_table) == 0
-    # Allow up to 10 to absorb startup churn — the invariant we're asserting is
-    # "O(workers), not O(rows)". Pre-M3 this would be 50+.
-    assert len(checkouts) <= 10, (
-        f"pool checkouts during {n_rows}-row drain: {len(checkouts)}; expected O(workers), not O(rows)"
-    )
+    assert len(deletes) == expected_deletes
+    assert len(checkouts) < n_rows // 2, f"pool checkouts for {n_rows} rows: {len(checkouts)}"
 
 
 async def test_concurrent_drain_with_eight_workers_holds_pool_bounded(pg_engine, outbox_table) -> None:
-    """T2 — multi-worker drain: 500 rows + max_workers=8 keeps pool checkouts O(workers).
+    """Eight workers drain 500 rows with a four-slot pool and batched writes.
 
-    The M3 baseline (test above) exercises max_workers=1 (2 steady-state pool
-    connections: 1 fetch + 1 writer). This test raises the bar to max_workers=8
-    (9 steady-state: 1 fetch + 8 writers) and asserts under sustained concurrent
-    drain: no duplicate deliveries, no lost rows, all terminal writes land, and
-    checkouts stay bounded by O(workers). Uses a locally-tuned engine
-    (``pool_size=20``) so the test's connection budget is self-documenting and
-    doesn't perturb the conftest fixture used by every other integration test.
+    A per-worker reservation would starve the pool. A checkout per row would exceed the checkout bound.
     """
-    # ``str(url)`` masks the password as ``***``; render with hide_password=False so
-    # asyncpg authenticates against the real DSN.
     dsn = pg_engine.url.render_as_string(hide_password=False)
-    local_engine = create_async_engine(dsn, future=True, pool_size=20, max_overflow=5)
+    local_engine = create_async_engine(dsn, pool_size=4, max_overflow=0)
     try:
         broker = OutboxBroker(local_engine, outbox_table=outbox_table)
         n_rows = 500
@@ -1712,6 +1691,7 @@ async def test_concurrent_drain_with_eight_workers_holds_pool_bounded(pg_engine,
             "orders",
             max_workers=8,
             fetch_batch_size=50,
+            terminal_flush_batch_size=16,
             min_fetch_interval=0.02,
             max_fetch_interval=0.1,
         )
@@ -1733,20 +1713,13 @@ async def test_concurrent_drain_with_eight_workers_holds_pool_bounded(pg_engine,
         try:
             async with broker:
                 await _wait_until(lambda: len(received) == n_rows, timeout=30.0)
-                # Settle: allow terminal DELETEs from 8 workers to flush before shutdown.
-                await asyncio.sleep(0.5)
         finally:
             event.remove(local_engine.sync_engine, "checkout", _on_checkout)
 
         assert sorted(received) == list(range(n_rows)), "lost or out-of-range rows"
         assert len(received) == len(set(received)), "duplicate deliveries"
         assert await _row_count(local_engine, outbox_table) == 0, "terminal writes did not land"
-        # Steady-state: 9 SQLAlchemy connections (1 fetch + 8 writers). Allow ~16
-        # of startup/health-probe churn. Pre-M3 with n=500 would be 500+ checkouts.
-        assert len(checkouts) <= 25, (
-            f"pool checkouts during {n_rows}-row drain at max_workers=8: {len(checkouts)}; "
-            f"expected O(workers), not O(rows)"
-        )
+        assert len(checkouts) < n_rows // 2, f"pool checkouts for {n_rows} rows: {len(checkouts)}"
     finally:
         await local_engine.dispose()
 
@@ -2737,13 +2710,7 @@ async def test_listen_failure_falls_back_to_polling_against_real_postgres(
     pg_engine: AsyncEngine,
     outbox_table: Table,
 ) -> None:
-    """With the LISTEN connection unavailable, delivery still happens via polling.
-
-    Prior coverage stubbed ``asyncpg.connect``/``add_listener`` to fail in unit tests;
-    this drives a real subscriber against live Postgres whose ``_open_listen_connection``
-    returns None (the documented fallback) and asserts the row is still delivered within
-    the polling interval — proving the fetch loop does not wedge without LISTEN.
-    """
+    """Delivery continues via polling when LISTEN cannot open."""
     received: list[dict[str, Any]] = []
     broker = OutboxBroker(pg_engine, outbox_table=outbox_table)
 
@@ -2751,10 +2718,8 @@ async def test_listen_failure_falls_back_to_polling_against_real_postgres(
     async def handle(body: dict[str, Any]) -> None:
         received.append(body)
 
-    sub = next(iter(broker._subscribers))  # noqa: SLF001
     session_factory = async_sessionmaker(pg_engine, expire_on_commit=False)
-    # Force the LISTEN setup to report failure → polling-only path.
-    with mock.patch.object(sub, "_open_listen_connection", new=mock.AsyncMock(return_value=None)):
+    with mock.patch.object(asyncpg.Connection, "add_listener", side_effect=OSError("LISTEN unavailable")):
         async with broker:
             async with session_factory() as session, session.begin():
                 await broker.publish({"order_id": 7}, queue="orders", session=session)
@@ -2764,18 +2729,66 @@ async def test_listen_failure_falls_back_to_polling_against_real_postgres(
     assert await _row_count(pg_engine, outbox_table) == 0
 
 
-async def test_worker_rebuilds_writer_connection_after_flush_failure(
+async def test_polling_continues_until_listener_reconnects(
+    pg_engine: AsyncEngine,
+    outbox_table: Table,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A disconnected listener leaves polling active and re-registers after reconnecting.
+
+    Coupling fetch to listener recovery delays polling; losing the subscription on reconnect delays NOTIFY.
+    """
+    ready: asyncio.Queue[int] = asyncio.Queue()
+    allow_reconnect = asyncio.Event()
+    first_listener_registered = asyncio.Event()
+    original_add_listener = asyncpg.Connection.add_listener
+    received: list[int] = []
+    notify_fetches = 0
+
+    def record(event: str, tags: Mapping[str, Any]) -> None:
+        nonlocal notify_fetches
+        if event == "fetched" and tags["queue"] == "notify":
+            notify_fetches += 1
+
+    broker = OutboxBroker(pg_engine, outbox_table=outbox_table, metrics_recorder=record)
+
+    async def add_listener(conn, channel, callback) -> None:
+        if first_listener_registered.is_set():
+            await allow_reconnect.wait()
+        await original_add_listener(conn, channel, callback)
+        first_listener_registered.set()
+        ready.put_nowait(conn.get_server_pid())
+
+    @broker.subscriber("poll", min_fetch_interval=0.02, max_fetch_interval=0.1)
+    @broker.subscriber("notify", min_fetch_interval=10, max_fetch_interval=10)
+    async def handle(body: dict) -> None:
+        received.append(body["i"])
+
+    monkeypatch.setattr("faststream_outbox._listener._BACKOFF_RESET_THRESHOLD_SECONDS", 0)
+    with mock.patch.object(asyncpg.Connection, "add_listener", new=add_listener):
+        async with broker:
+            pid = await asyncio.wait_for(ready.get(), timeout=3.0)
+            await _wait_until(lambda: notify_fetches > 0)
+            async with pg_engine.begin() as conn:
+                assert await conn.scalar(select(func.pg_terminate_backend(pid)))
+                await broker.publish({"i": 1}, queue="poll", session=conn)
+            await _wait_until(lambda: received == [1])
+            assert ready.empty()
+            fetches_before_reconnect = notify_fetches
+            allow_reconnect.set()
+            new_pid = await asyncio.wait_for(ready.get(), timeout=3.0)
+            assert new_pid != pid
+            await _wait_until(lambda: notify_fetches > fetches_before_reconnect)
+            async with pg_engine.begin() as conn:
+                await broker.publish({"i": 2}, queue="notify", session=conn)
+            await _wait_until(lambda: received == [1, 2], timeout=2.0)
+
+
+async def test_worker_recovers_after_flush_failure(
     pg_engine: AsyncEngine,
     outbox_table: Table,
 ) -> None:
-    """A terminal-write failure poisons the worker's writer connection; it must rebuild and recover.
-
-    Prior coverage only drove this with MagicMock engines (asserting ``connect`` was called
-    twice). Here a real terminal ``delete_with_lease`` raises once against live Postgres,
-    forcing ``_run_with_reconnect`` to tear down and reopen the AUTOCOMMIT writer connection.
-    The row then redelivers via lease expiry and clears on the second, successful attempt —
-    proving the rebuilt connection actually drains rows.
-    """
+    """A failed terminal write redelivers after lease expiry and clears on the next attempt."""
     received: list[int] = []
     broker = OutboxBroker(pg_engine, outbox_table=outbox_table)
 
@@ -2805,8 +2818,6 @@ async def test_worker_rebuilds_writer_connection_after_flush_failure(
         async with broker:
             async with session_factory() as session, session.begin():
                 await broker.publish({"i": 0}, queue="orders", session=session)
-            # First delete raises (poisons the writer conn); after reconnect + lease-expiry
-            # reclaim, the second delete lands and the row clears.
             await _wait_until(lambda: calls["n"] >= 2, timeout=15.0)
 
             async def _deleted() -> bool:
@@ -2818,10 +2829,10 @@ async def test_worker_rebuilds_writer_connection_after_flush_failure(
                     break
                 await asyncio.sleep(0.1)  # pragma: no cover  # slow-hardware safety valve
             else:  # pragma: no cover - only when the row is never cleared, failing the test
-                msg = "row not cleared after writer-connection rebuild"
+                msg = "row not cleared after retry"
                 raise AssertionError(msg)
 
-    assert calls["n"] >= 2, "the terminal write must be retried after the connection rebuild"
+    assert calls["n"] >= 2, "the terminal write must be retried after lease expiry"
     assert received  # handler ran (at least once; redelivery may run it again)
 
 
