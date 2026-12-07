@@ -1977,10 +1977,7 @@ async def test_batched_flush_deletes_all_rows(pg_engine: AsyncEngine, outbox_tab
     assert len(acked) == n_rows, f"one acked metric per deleted row expected, got {len(acked)}"
 
 
-@pytest.mark.parametrize("max_workers", [1, 2], ids=["worker-local", "shared"])
-async def test_batched_flush_lease_lost_row_redelivers(
-    pg_engine: AsyncEngine, outbox_table: Table, max_workers: int
-) -> None:
+async def test_batched_flush_lease_lost_row_redelivers(pg_engine: AsyncEngine, outbox_table: Table) -> None:
     """A buffered row whose lease is stolen before its batch flush emits lease_lost, not acked.
 
     While its handler runs, one row's ``acquired_token`` is overwritten from a separate
@@ -2023,7 +2020,7 @@ async def test_batched_flush_lease_lost_row_redelivers(
 
     @broker.subscriber(
         "orders",
-        max_workers=max_workers,
+        max_workers=1,
         min_fetch_interval=0.02,
         max_fetch_interval=0.1,
         fetch_batch_size=10,
@@ -3651,13 +3648,18 @@ async def test_shared_delete_failure_leaves_rows_reclaimable(
     assert await _row_count(pg_engine, outbox_table) == 0
 
 
-@pytest.mark.parametrize("expire_deadline", [False, True], ids=["cancel-collection", "deadline-already-due"])
+@pytest.mark.parametrize(
+    ("flush_delay", "settles"),
+    [
+        pytest.param(10.0, False, id="cancel-collection"),
+        pytest.param(0.0, True, id="deadline-already-due"),
+        pytest.param(0.02, True, id="deadline-elapses"),
+    ],
+)
 async def test_partial_shared_batch_during_drain(
-    pg_engine: AsyncEngine, outbox_table: Table, monkeypatch: pytest.MonkeyPatch, expire_deadline: bool
+    pg_engine: AsyncEngine, outbox_table: Table, monkeypatch: pytest.MonkeyPatch, flush_delay: float, settles: bool
 ) -> None:
-    monkeypatch.setattr(
-        "faststream_outbox.subscriber._settlement._SHARED_FLUSH_DELAY_SECONDS", 0.0 if expire_deadline else 10.0
-    )
+    monkeypatch.setattr("faststream_outbox.subscriber._settlement._SHARED_FLUSH_DELAY_SECONDS", flush_delay)
     handled = asyncio.Event()
     events: list[str] = []
 
@@ -3678,7 +3680,53 @@ async def test_partial_shared_batch_during_drain(
     async with asyncio.timeout(5), broker:
         await handled.wait()
 
-    expected_events = ("acked",) if expire_deadline else ("drain_timeout", "dispatch_abandoned")
+    expected_events = ("acked",) if settles else ("drain_timeout", "dispatch_abandoned")
     observed = {"acked", "drain_timeout", "dispatch_abandoned"}.intersection(events)
     assert observed == set(expected_events)
-    assert await _row_count(pg_engine, outbox_table) == (0 if expire_deadline else 1)
+    assert await _row_count(pg_engine, outbox_table) == (0 if settles else 1)
+
+
+async def test_shared_delete_preserves_row_reclaimed_after_buffering(
+    pg_engine: AsyncEngine, outbox_table: Table
+) -> None:
+    delete_started = asyncio.Event()
+    release_delete = asyncio.Event()
+    events: list[tuple[str, Mapping[str, Any]]] = []
+    original = OutboxClient.delete_batch_with_lease
+
+    async def delete(client, conn, pairs):
+        assert len(pairs) == 2
+        delete_started.set()
+        await release_delete.wait()
+        return await original(client, conn, pairs)
+
+    def record(event: str, tags: Mapping[str, Any]) -> None:
+        events.append((event, tags))
+
+    broker = OutboxBroker(pg_engine, outbox_table=outbox_table, metrics_recorder=record)
+
+    @broker.subscriber("orders", max_workers=2, terminal_flush_batch_size=2)
+    async def handle(body: int) -> None: ...
+
+    sessions = async_sessionmaker(pg_engine, expire_on_commit=False)
+    async with sessions() as session, session.begin():
+        marker = await broker.publish(1, queue="orders", session=session)
+        await broker.publish(2, queue="orders", session=session)
+    assert marker is not None
+
+    replacement_token = uuid.uuid4()
+    with mock.patch.object(OutboxClient, "delete_batch_with_lease", delete):
+        async with asyncio.timeout(5), broker:
+            await delete_started.wait()
+            assert not any(event == "acked" for event, _ in events)
+            async with pg_engine.begin() as conn:
+                await conn.execute(
+                    outbox_table.update().where(outbox_table.c.id == marker).values(acquired_token=replacement_token)
+                )
+            release_delete.set()
+            await _wait_until(lambda: any(event == "acked" for event, _ in events))
+
+    assert [tags["row_id"] for event, tags in events if event == "lease_lost"] == [marker]
+    assert sum(event == "acked" for event, _ in events) == 1
+    async with pg_engine.connect() as conn:
+        assert (await conn.execute(select(outbox_table.c.acquired_token))).scalars().all() == [replacement_token]
