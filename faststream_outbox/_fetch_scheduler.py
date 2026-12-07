@@ -4,7 +4,7 @@ import asyncio
 import dataclasses
 import logging
 import typing
-from collections import Counter, defaultdict
+from collections import defaultdict
 from collections.abc import Iterable
 from contextlib import AsyncExitStack, suppress
 
@@ -43,6 +43,7 @@ class FetchScheduler:
 
     def __init__(self) -> None:
         self._states: dict[OutboxSubscriber, _ClaimState] = {}
+        self._subscribers_by_queue: dict[str, list[OutboxSubscriber]] = defaultdict(list)
         self._wake = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
         self._group_tasks: set[asyncio.Task[None]] = set()
@@ -52,12 +53,20 @@ class FetchScheduler:
         for subscriber in subscribers:
             self._states.setdefault(subscriber, _ClaimState())
             subscriber._fetch_wakeup = self._wake.set  # noqa: SLF001
-        queue_counts = Counter(queue for sub in self._states for queue in sub._served_queues)  # noqa: SLF001
+        self._subscribers_by_queue.clear()
+        for sub in self._states:
+            for queue in sub._served_queues:  # noqa: SLF001
+                self._subscribers_by_queue[queue].append(sub)
         for sub, state in self._states.items():
-            state.has_disjoint_queues = all(queue_counts[queue] == 1 for queue in sub._served_queues)  # noqa: SLF001
+            state.has_disjoint_queues = all(len(self._subscribers_by_queue[queue]) == 1 for queue in sub._served_queues)  # noqa: SLF001
         if self._states and self._task is None:
             self._task = asyncio.create_task(self._run())
         self._wake.set()
+
+    def notify(self, queue: str | None) -> None:
+        subscribers = self._states if queue is None else self._subscribers_by_queue.get(queue, ())
+        for sub in subscribers:
+            sub._wake_for_notification(queue)  # noqa: SLF001
 
     def is_alive(self) -> bool:
         return self._task is None or not self._task.done()
@@ -75,6 +84,7 @@ class FetchScheduler:
             subscriber._fetch_wakeup = None  # noqa: SLF001
             subscriber._claim_result = None  # noqa: SLF001
         self._states.clear()
+        self._subscribers_by_queue.clear()
 
     async def _run(self) -> None:
         clock = asyncio.get_running_loop().time

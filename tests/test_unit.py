@@ -743,6 +743,93 @@ async def test_broker_stop_sets_running_false_before_stopping_subscribers() -> N
     assert broker.running is False
 
 
+async def test_repeated_broker_start_does_not_restart_running_subscriber() -> None:
+    broker = _make_broker()
+
+    async def handle(body: str) -> None: ...
+
+    sub = broker.subscriber("orders")
+    sub(handle)
+    with (
+        patch.object(broker, "connect", new_callable=AsyncMock),
+        patch.object(sub, "start", new_callable=AsyncMock) as subscriber_start,
+    ):
+        try:
+            await broker.start()
+            await broker.start()
+        finally:
+            await broker.stop()
+
+    subscriber_start.assert_awaited_once()
+
+
+async def test_broker_cleans_up_and_retries_after_startup_failure() -> None:
+    broker = _make_broker()
+
+    async def handle(body: str) -> None: ...
+
+    sub = broker.subscriber("orders")
+    sub(handle)
+    with (
+        patch.object(broker, "connect", new_callable=AsyncMock),
+        patch.object(sub, "start", new_callable=AsyncMock) as subscriber_start,
+        patch.object(sub, "stop", new_callable=AsyncMock) as subscriber_stop,
+        patch.object(broker, "_start_queue_lag", side_effect=[RuntimeError("startup failed"), None]),
+    ):
+        try:
+            with pytest.raises(RuntimeError, match="startup failed"):
+                await broker.start()
+            assert not broker.running
+            subscriber_stop.assert_awaited_once()
+            await broker.start()
+            assert broker.running
+            assert subscriber_start.await_count == 2
+        finally:
+            await broker.stop()
+
+
+async def test_cancelling_a_stop_caller_does_not_cancel_teardown() -> None:
+    broker = _make_broker()
+    stopping = asyncio.Event()
+    release = asyncio.Event()
+    stopped = asyncio.Event()
+
+    async def handle(body: str) -> None: ...
+
+    sub = broker.subscriber("orders")
+    sub(handle)
+
+    async def stop_subscriber() -> None:
+        stopping.set()
+        await release.wait()
+        stopped.set()
+
+    with (
+        patch.object(sub, "stop", side_effect=stop_subscriber) as subscriber_stop,
+        patch.object(broker, "connect", new_callable=AsyncMock),
+        patch.object(sub, "start", new_callable=AsyncMock) as subscriber_start,
+    ):
+        stop = asyncio.create_task(broker.stop())
+        try:
+            async with asyncio.timeout(1):
+                await stopping.wait()
+                stop.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await stop
+                restart = asyncio.create_task(broker.start())
+                second_stop = asyncio.create_task(broker.stop())
+                await asyncio.sleep(0)
+                subscriber_start.assert_not_awaited()
+                release.set()
+                await asyncio.gather(restart, second_stop)
+                assert stopped.is_set()
+                subscriber_stop.assert_awaited_once()
+                subscriber_start.assert_awaited_once()
+        finally:
+            release.set()
+            await broker.stop()
+
+
 async def test_broker_stop_does_not_dispose_the_caller_engine() -> None:
     """INVARIANT: the broker never disposes the ``AsyncEngine`` -- the caller owns it.
 

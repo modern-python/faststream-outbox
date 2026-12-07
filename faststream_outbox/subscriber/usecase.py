@@ -510,6 +510,10 @@ class OutboxSubscriber(TasksMixin, SubscriberUsecase[OutboxInnerMessage]):
         start_perf = time.perf_counter()
         try:
             await self.consume(row)
+        except asyncio.CancelledError:
+            row.handler_duration_seconds = time.perf_counter() - start_perf
+            self._emit_dispatch_abandoned(row)
+            raise
         except _OutboxConfigError:
             # A programming guard tripped after the handler ran. Write the outcome the ack
             # middleware recorded, then re-raise: sync test dispatch surfaces it from
@@ -835,7 +839,7 @@ class OutboxSubscriber(TasksMixin, SubscriberUsecase[OutboxInnerMessage]):
         return (OutboxFakePublisher(producer=self._outer_config.producer),)  # ty: ignore[invalid-explicit-return]
 
     @override
-    async def process_message(self, msg: OutboxInnerMessage) -> "Response":  # noqa: C901
+    async def process_message(self, msg: OutboxInnerMessage) -> "Response":
         """Outbox-specific process_message — header propagation (G3) hook.
 
         Optionally fills empty Response headers with the inbound message's
@@ -862,62 +866,50 @@ class OutboxSubscriber(TasksMixin, SubscriberUsecase[OutboxInnerMessage]):
                 stack.enter_context(context.scope(k, v))
 
             middlewares: list[typing.Any] = []
-            for base_m in self._SubscriberUsecase__build__middlewares_stack():  # ty: ignore[missing-attribute]
-                middleware = base_m(msg, context=context)
-                middlewares.append(middleware)
-                await middleware.__aenter__()
+            try:
+                for base_m in self._SubscriberUsecase__build__middlewares_stack():  # ty: ignore[missing-attribute]
+                    middleware = base_m(msg, context=context)
+                    await middleware.__aenter__()
+                    middlewares.append(middleware)
 
-            cache: dict[typing.Any, typing.Any] = {}
-            parsing_error: Exception | None = None
-            for h in self.calls:
-                try:
+                cache: dict[typing.Any, typing.Any] = {}
+                for h in self.calls:
                     message = await h.is_suitable(msg, cache)
-                except Exception as e:  # noqa: BLE001
-                    parsing_error = e
-                    break
+                    if message is not None:
+                        break
+                else:
+                    error_msg = f"There is no suitable handler for {msg=}"
+                    raise SubscriberNotFound(error_msg)
 
-                if message is not None:
-                    stack.enter_context(
-                        context.scope("log_context", self.get_log_context(message)),
-                    )
-                    stack.enter_context(context.scope("message", message))
+                stack.enter_context(context.scope("log_context", self.get_log_context(message)))
+                stack.enter_context(context.scope("message", message))
+            finally:
+                for middleware in middlewares:
+                    stack.push_async_exit(middleware.__aexit__)
 
-                    for m in middlewares:
-                        stack.push_async_exit(m.__aexit__)
+            result_msg = ensure_response(
+                await h.call(
+                    message=message,
+                    _extra_middlewares=(m.consume_scope for m in middlewares[::-1]),
+                ),
+            )
 
-                    result_msg = ensure_response(
-                        await h.call(
-                            message=message,
-                            _extra_middlewares=(m.consume_scope for m in middlewares[::-1]),
-                        ),
-                    )
+            if not result_msg.correlation_id:
+                result_msg.correlation_id = message.correlation_id
 
-                    if not result_msg.correlation_id:
-                        result_msg.correlation_id = message.correlation_id
+            self._maybe_propagate_inbound_headers(result_msg, message)
+            self._reject_outbox_response_with_foreign_publisher(result_msg, h.handler)
 
-                    self._maybe_propagate_inbound_headers(result_msg, message)
+            for p in chain(
+                self._SubscriberUsecase__get_response_publisher(message),  # ty: ignore[missing-attribute]
+                h.handler._publishers,  # noqa: SLF001
+            ):
+                await p._publish(  # noqa: SLF001
+                    result_msg.as_publish_command(),
+                    _extra_middlewares=(m.publish_scope for m in middlewares[::-1]),
+                )
 
-                    self._reject_outbox_response_with_foreign_publisher(result_msg, h.handler)
-
-                    for p in chain(
-                        self._SubscriberUsecase__get_response_publisher(message),  # ty: ignore[missing-attribute]
-                        h.handler._publishers,  # noqa: SLF001
-                    ):
-                        await p._publish(  # noqa: SLF001
-                            result_msg.as_publish_command(),
-                            _extra_middlewares=(m.publish_scope for m in middlewares[::-1]),
-                        )
-
-                    return result_msg
-
-            for m in middlewares:
-                stack.push_async_exit(m.__aexit__)
-
-            if parsing_error:
-                raise parsing_error
-
-            error_msg = f"There is no suitable handler for {msg=}"
-            raise SubscriberNotFound(error_msg)
+            return result_msg
 
         return ensure_response(None)
 

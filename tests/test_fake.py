@@ -1327,6 +1327,7 @@ async def test_drain_timeout_emits_warning_and_metric_in_fake_mode() -> None:
             await sub.stop()
 
     assert "drain_timeout" in events  # the recorder seam fired
+    assert events.count("dispatched") == events.count("dispatch_abandoned") == 1
     warned = any(
         call.kwargs.get("log_level") == logging.WARNING and "drain timed out" in str(call.kwargs.get("message", ""))
         for call in log_spy.call_args_list
@@ -2309,6 +2310,39 @@ async def test_no_matching_filter_leaves_row_for_retry() -> None:
         await broker.publish({"order_id": 1}, queue="orders", session=fake_session())
 
     assert len(test_broker.fake_client.rows) == 1
+
+
+async def test_middleware_entry_failure_unwinds_entered_middleware() -> None:
+    exits: list[type[BaseException] | None] = []
+
+    class FirstMiddleware(BaseMiddleware):
+        async def after_processed(
+            self,
+            exc_type: type[BaseException] | None = None,
+            exc_val: BaseException | None = None,
+            exc_tb: TracebackType | None = None,
+        ) -> None:
+            del exc_val, exc_tb
+            exits.append(exc_type)
+
+    class FailingMiddleware(BaseMiddleware):
+        async def on_receive(self) -> None:
+            msg = "middleware entry failed"
+            raise RuntimeError(msg)
+
+    broker = OutboxBroker(
+        outbox_table=make_outbox_table(MetaData()),
+        middlewares=[FirstMiddleware, FailingMiddleware],
+    )
+
+    @broker.subscriber("orders")
+    async def handle(body: str) -> None:
+        pytest.fail(f"handler ran after middleware entry failed: {body}")  # pragma: no cover
+
+    async with TestOutboxBroker(broker):
+        await broker.publish("order", queue="orders", session=fake_session())
+
+    assert exits == [RuntimeError]
 
 
 class _SuppressingMiddleware(BaseMiddleware):
