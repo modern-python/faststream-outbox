@@ -206,6 +206,8 @@ class OutboxBroker(
         self._warned_foreign_config_ids: set[int] = set()
         self._fetch_scheduler = FetchScheduler()
         self._listener_task: asyncio.Task[None] | None = None
+        self._stop_task: asyncio.Task[None] | None = None
+        self._lifecycle_lock = asyncio.Lock()
 
     @property
     def client(self) -> AbstractOutboxClient:
@@ -235,6 +237,18 @@ class OutboxBroker(
 
     @override
     async def start(self) -> None:
+        if self._stop_task is not None and not self._stop_task.done():
+            await asyncio.shield(self._stop_task)
+        async with self._lifecycle_lock:
+            if self.running:
+                return
+            try:
+                await self._start()
+            except BaseException:
+                await self._stop()
+                raise
+
+    async def _start(self) -> None:
         await self.connect()
         await super().start()
         self._start_fetch_scheduler()
@@ -257,9 +271,7 @@ class OutboxBroker(
         self._fetch_scheduler.start(sub for sub in self.subscribers if isinstance(sub, OutboxSubscriber) and sub.calls)
 
     def _wake_subscribers(self, queue: str | None) -> None:
-        for sub in self.subscribers:
-            if isinstance(sub, OutboxSubscriber):
-                sub._wake_for_notification(queue)  # noqa: SLF001
+        self._fetch_scheduler.notify(queue)
 
     async def _start_queue_lag(self) -> None:
         """Start the recorder's sampler for the queues registered on this broker."""
@@ -347,6 +359,17 @@ class OutboxBroker(
 
     @override
     async def stop(self, *_args: object, **_kwargs: object) -> None:
+        if self._stop_task is None or self._stop_task.done():
+            self.running = False
+            self._fetch_scheduler.pause()
+            self._stop_task = asyncio.create_task(self._stop_serialized())
+        await asyncio.shield(self._stop_task)
+
+    async def _stop_serialized(self) -> None:
+        async with self._lifecycle_lock:
+            await self._stop()
+
+    async def _stop(self) -> None:
         # Concurrent subscriber stop. Sequential parent stop (BrokerUsecase.stop's
         # ``for sub in subscribers: await sub.stop()``) would give a total bound of
         # N x graceful_timeout, exceeding K8s default terminationGracePeriodSeconds=30s
