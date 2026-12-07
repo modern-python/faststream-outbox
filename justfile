@@ -20,26 +20,27 @@ test-dr:
         $compose run --rm --build dr uv run pytest tests_dr -s -k "$scenario"
     done
 
-# Verify an RC wheel against rows left by 0.23.0. Requires a disposable POSTGRES_DSN.
-test-upgrade wheel version:
+# Verify a candidate wheel against rows left by a published wheel. Requires a disposable POSTGRES_DSN.
+test-upgrade wheel version source_version="0.23.0":
     #!/usr/bin/env bash
     set -euo pipefail
     : "${POSTGRES_DSN:?Set POSTGRES_DSN to an isolated PostgreSQL database}"
     wheel={{quote(wheel)}}
     version={{quote(version)}}
+    source_version={{quote(source_version)}}
     [[ -f "$wheel" && "$wheel" == *.whl ]]
     tmp=$(mktemp -d)
     trap 'rm -rf "$tmp"' EXIT
     uv venv --quiet "$tmp/old"
     uv venv --quiet "$tmp/new"
     uv pip install --no-config --default-index https://pypi.org/simple --python "$tmp/old/bin/python" \
-        --only-binary faststream-outbox 'faststream-outbox[asyncpg,validate]==0.23.0'
+        --only-binary faststream-outbox "faststream-outbox[asyncpg,validate]==$source_version"
     uv pip install --no-config --default-index https://pypi.org/simple --python "$tmp/new/bin/python" "$wheel[asyncpg,validate]"
     table=$("$tmp/old/bin/python" -I -c 'from uuid import uuid4; print("upgrade_" + uuid4().hex[:16])')
-    trap 'status=$?; "$tmp/old/bin/python" -I tests_dr/upgrade_smoke.py cleanup 0.23.0 "$table" || status=1; rm -rf "$tmp"; exit "$status"' EXIT
-    "$tmp/old/bin/python" -I tests_dr/upgrade_smoke.py seed 0.23.0 "$table"
+    trap 'status=$?; "$tmp/old/bin/python" -I tests_dr/upgrade_smoke.py cleanup "$source_version" "$table" || status=1; rm -rf "$tmp"; exit "$status"' EXIT
+    "$tmp/old/bin/python" -I tests_dr/upgrade_smoke.py seed "$source_version" "$table"
     "$tmp/new/bin/python" -I tests_dr/upgrade_smoke.py exercise "$version" "$table"
-    echo "Upgrade smoke test passed from 0.23.0 to $version"
+    echo "Upgrade smoke test passed from $source_version to $version"
 
 test-ci:
     uv run --no-sync pytest --cov=. --cov-report term-missing --cov-report xml
