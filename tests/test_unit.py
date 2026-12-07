@@ -25,7 +25,7 @@ from faststream.specification import AsyncAPI
 from pydantic import BaseModel
 from sqlalchemy import MetaData, Table
 from sqlalchemy.dialects import postgresql
-from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, create_async_engine
 from typing_extensions import get_protocol_members
 
 from faststream_outbox import (
@@ -495,7 +495,7 @@ def test_broker_constructs_without_engine() -> None:
 
 
 def test_broker_with_engine_has_client() -> None:
-    engine = AsyncMock()
+    engine = MagicMock(spec=AsyncEngine)
     broker = _make_broker(engine)
     assert broker.config.broker_config.client is not None
 
@@ -585,10 +585,12 @@ async def test_broker_ping_no_client_returns_false() -> None:
 
 
 async def test_broker_ping_when_engine_query_fails() -> None:
-    engine = AsyncMock()
-    engine.connect.return_value.__aenter__.side_effect = ConnectionError("nope")
+    engine = MagicMock(spec=AsyncEngine)
+    connection = engine.connect.return_value.__aenter__.return_value
+    connection.execute = AsyncMock(side_effect=ConnectionError("nope"))
     broker = _make_broker(engine)
     assert await broker.ping() is False
+    connection.execute.assert_awaited_once()
 
 
 async def test_broker_ping_times_out_on_hung_query(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -606,7 +608,7 @@ async def test_broker_ping_times_out_on_hung_query(monkeypatch: pytest.MonkeyPat
         async def __aexit__(self, *_exc: object) -> bool:
             return False
 
-    engine = AsyncMock()
+    engine = MagicMock(spec=AsyncEngine)
     engine.connect = _ConnCtx  # AsyncEngine.connect() returns an async CM (sync call)
     broker = _make_broker(engine)
     assert await broker.ping() is False
@@ -1354,7 +1356,7 @@ def test_broker_client_property_raises_without_engine() -> None:
 async def test_broker_validate_schema_delegates_to_client() -> None:
     metadata = MetaData()
     t = make_outbox_table(metadata)
-    engine = AsyncMock()
+    engine = MagicMock(spec=AsyncEngine)
     broker = OutboxBroker(engine, outbox_table=t)
     broker.config.broker_config.client = AsyncMock()
     await broker.validate_schema()
@@ -1466,7 +1468,7 @@ async def test_broker_ping_done_subscriber_task_is_false() -> None:
 
     metadata = MetaData()
     t = make_outbox_table(metadata)
-    engine = AsyncMock()
+    engine = MagicMock(spec=AsyncEngine)
     broker = OutboxBroker(engine, outbox_table=t)
 
     @broker.subscriber("orders")
@@ -1485,7 +1487,7 @@ async def test_broker_ping_live_subscriber_task_is_true() -> None:
 
     metadata = MetaData()
     t = make_outbox_table(metadata)
-    engine = AsyncMock()
+    engine = MagicMock(spec=AsyncEngine)
     broker = OutboxBroker(engine, outbox_table=t)
 
     @broker.subscriber("orders")
@@ -1503,7 +1505,7 @@ async def test_broker_ping_checks_router_registered_subscribers() -> None:
     """B11: a dead task on a router-registered subscriber must fail the probe."""
     metadata = MetaData()
     t = make_outbox_table(metadata)
-    engine = AsyncMock()
+    engine = MagicMock(spec=AsyncEngine)
     broker = OutboxBroker(engine, outbox_table=t)
     router = OutboxRouter()
 
@@ -1527,7 +1529,7 @@ async def test_broker_ping_honors_timeout_when_probe_hangs() -> None:
     """B12: ping(timeout) must bound a hanging client.ping() and return False, not hang."""
     metadata = MetaData()
     t = make_outbox_table(metadata)
-    engine = AsyncMock()
+    engine = MagicMock(spec=AsyncEngine)
     broker = OutboxBroker(engine, outbox_table=t)
 
     async def _hang() -> bool:
