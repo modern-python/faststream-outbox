@@ -65,13 +65,16 @@ from faststream_outbox.schema_validation import (
     _validate_check_constraints_sync,
     _validate_schema_sync,
 )
-from faststream_outbox.subscriber.usecase import (
+from faststream_outbox.subscriber._settlement import (
     _LAST_EXCEPTION_MAX_CHARS,
     _TRUNCATION_SUFFIX,
+    LeaseSettlement,
+    _PendingFlush,
+)
+from faststream_outbox.subscriber.usecase import (
     OutboxSubscriber,
     _compute_backoff,
     _OutboxConfigError,
-    _PendingFlush,
 )
 from faststream_outbox.testing import FakeOutboxClient
 
@@ -2128,7 +2131,7 @@ async def test_flush_retry_threads_writer_conn_into_mark_pending(writer_conn: ob
     with patch.object(fake, "mark_pending_with_lease", new=AsyncMock(return_value=True)) as spy:
         async with test_broker:
             sub = next(iter(broker._subscribers))  # noqa: SLF001
-            await sub._flush_retry(msg, writer_conn=conn_arg)  # noqa: SLF001
+            await LeaseSettlement(sub, writer_conn=conn_arg)._flush_retry(msg)  # noqa: SLF001
 
     spy.assert_awaited_once()
     assert spy.await_args is not None
@@ -2280,8 +2283,8 @@ async def test_worker_inner_swallows_config_error_without_reconnect() -> None:
         sub._inflight.put_nowait(_make_msg(queue="orders"))  # noqa: SLF001
         calls = {"n": 0}
 
-        async def _raise_then_stop(row: object, *, writer_conn: object, buffer: object = None) -> None:
-            del row, writer_conn, buffer
+        async def _raise_then_stop(row: object, *, settlement: LeaseSettlement) -> None:
+            del row, settlement
             calls["n"] += 1
             sub.running = False  # let the worker loop exit after this row
             msg = "bad relay chain"
@@ -2340,7 +2343,7 @@ async def test_flush_terminal_logs_lease_lost_at_warning_with_structured_fields(
     async with test_broker:
         sub = next(iter(broker._subscribers))  # noqa: SLF001
         with patch.object(sub, "_log") as spy_log:
-            await sub._flush_terminal(msg, writer_conn=None)  # noqa: SLF001
+            await LeaseSettlement(sub, writer_conn=None)._flush_terminal(msg)  # noqa: SLF001
 
     spy_log.assert_called_once()
     call = spy_log.call_args
@@ -2367,7 +2370,7 @@ async def test_flush_retry_logs_lease_lost_at_warning_with_structured_fields() -
     async with test_broker:
         sub = next(iter(broker._subscribers))  # noqa: SLF001
         with patch.object(sub, "_log") as spy_log:
-            await sub._flush_retry(msg, writer_conn=None)  # noqa: SLF001
+            await LeaseSettlement(sub, writer_conn=None)._flush_retry(msg)  # noqa: SLF001
 
     spy_log.assert_called_once()
     call = spy_log.call_args
@@ -2395,7 +2398,7 @@ async def test_flush_retry_propagates_error_with_writer_conn() -> None:
     async with test_broker:
         sub = next(iter(broker._subscribers))  # noqa: SLF001
         with pytest.raises(RuntimeError, match="retry write poisoned"):
-            await sub._flush_retry(msg, writer_conn=MagicMock())  # noqa: SLF001
+            await LeaseSettlement(sub, writer_conn=MagicMock())._flush_retry(msg)  # noqa: SLF001
 
 
 async def test_flush_buffer_empty_is_a_noop() -> None:
@@ -2410,7 +2413,7 @@ async def test_flush_buffer_empty_is_a_noop() -> None:
     async with test_broker:
         sub = next(iter(broker._subscribers))  # noqa: SLF001
         with patch.object(fake, "delete_batch_with_lease", new=AsyncMock()) as spy:
-            await sub._flush_buffer([], writer_conn=None)  # noqa: SLF001
+            await LeaseSettlement(sub).flush()
     spy.assert_not_awaited()
 
 
@@ -2433,9 +2436,11 @@ async def test_flush_buffer_db_error_task_dones_each_row_and_reraises() -> None:
         sub = next(iter(broker._subscribers))  # noqa: SLF001
         sub._inflight.put_nowait(_make_msg(queue="orders"))  # one unfinished task for the buffered row  # noqa: SLF001
         buffer = [_PendingFlush(row=_make_msg(id=7, queue="orders"), event="acked", tags={})]
+        settlement = LeaseSettlement(sub, writer_conn=MagicMock())
+        settlement._pending = buffer  # noqa: SLF001
         with pytest.raises(RuntimeError, match="batch delete poisoned"):
-            await sub._flush_buffer(buffer, writer_conn=MagicMock())  # noqa: SLF001
-        assert buffer == [], "the buffer must be cleared on the error path"
+            await settlement.flush()
+        assert not settlement.has_pending
         # task_done fired for the buffered row, so the drain barrier does not hang.
         await asyncio.wait_for(sub._inflight.join(), timeout=1.0)  # noqa: SLF001
 
@@ -2470,7 +2475,9 @@ async def test_flush_buffer_emits_lease_lost_for_ids_absent_from_returning_set()
             _PendingFlush(row=_make_msg(id=1, queue="orders"), event="acked", tags={"row_id": 1}),
             _PendingFlush(row=_make_msg(id=2, queue="orders"), event="acked", tags={"row_id": 2}),
         ]
-        await sub._flush_buffer(buffer, writer_conn=MagicMock())  # noqa: SLF001
+        settlement = LeaseSettlement(sub, writer_conn=MagicMock())
+        settlement._pending = buffer  # noqa: SLF001
+        await settlement.flush()
         await asyncio.wait_for(sub._inflight.join(), timeout=1.0)  # both rows task_done'd  # noqa: SLF001
 
     acked = [t for e, t in events if e == "acked"]
@@ -2504,7 +2511,9 @@ async def test_flush_buffer_matches_deleted_rows_on_id_and_lease_token() -> None
             _PendingFlush(row=stale, event="acked", tags={"copy": "stale"}),
             _PendingFlush(row=live, event="acked", tags={"copy": "live"}),
         ]
-        await sub._flush_buffer(buffer, writer_conn=None)  # noqa: SLF001
+        settlement = LeaseSettlement(sub, writer_conn=None)
+        settlement._pending = buffer  # noqa: SLF001
+        await settlement.flush()
 
     assert [t["copy"] for e, t in events if e == "acked"] == ["live"]
     assert [e for e, _ in events].count("lease_lost") == 1
@@ -2532,23 +2541,22 @@ async def test_worker_inner_flushes_partial_buffer_on_loop_exit() -> None:
         sub.running = True
         sub._inflight.put_nowait(_make_msg(queue="orders"))  # noqa: SLF001
 
-        async def _buffer_then_stop(row: OutboxInnerMessage, *, writer_conn: object, buffer: object = None) -> bool:
-            del writer_conn
-            typing.cast("list[_PendingFlush]", buffer).append(_PendingFlush(row=row, event="acked", tags={}))
+        async def _buffer_then_stop(row: OutboxInnerMessage, *, settlement: LeaseSettlement) -> bool:
+            assert await settlement.write_terminal(row, event="acked", tags={})
             sub.running = False  # exit the loop before any size/idle flush fires
             return True
 
-        flush_spy = AsyncMock()
+        flush_spy = AsyncMock(return_value=set())
         with (
             patch.object(sub, "dispatch_one", new=_buffer_then_stop),
-            patch.object(sub, "_flush_buffer", new=flush_spy),
+            patch.object(fake, "delete_batch_with_lease", new=flush_spy),
         ):
             await sub._worker_inner(writer_conn=None)  # noqa: SLF001
 
     flush_spy.assert_awaited_once()
     assert flush_spy.await_args is not None
-    flushed_buffer = flush_spy.await_args.args[0]
-    assert len(flushed_buffer) == 1, "the loop-exit flush must carry the still-buffered row"
+    pairs = flush_spy.await_args.args[1]
+    assert len(pairs) == 1, "the loop-exit flush must carry the still-buffered row"
 
 
 async def test_worker_inner_exit_flush_is_timeout_bounded_when_delete_hangs() -> None:
@@ -2584,14 +2592,13 @@ async def test_worker_inner_exit_flush_is_timeout_bounded_when_delete_hangs() ->
         sub.running = True
         sub._inflight.put_nowait(_make_msg(queue="orders"))  # noqa: SLF001
 
-        async def _buffer_then_stop(row: OutboxInnerMessage, *, writer_conn: object, buffer: object = None) -> bool:
-            del writer_conn
-            typing.cast("list[_PendingFlush]", buffer).append(_PendingFlush(row=row, event="acked", tags={}))
+        async def _buffer_then_stop(row: OutboxInnerMessage, *, settlement: LeaseSettlement) -> bool:
+            assert await settlement.write_terminal(row, event="acked", tags={})
             sub.running = False  # exit the loop so the finally-block exit flush runs
             return True
 
         with (
-            patch("faststream_outbox.subscriber.usecase._FLUSH_ON_EXIT_TIMEOUT_SECONDS", 0.05),
+            patch("faststream_outbox.subscriber._settlement._FLUSH_ON_EXIT_TIMEOUT_SECONDS", 0.05),
             patch.object(sub, "dispatch_one", new=_buffer_then_stop),
         ):
             started = time.monotonic()
@@ -2637,14 +2644,13 @@ async def test_worker_inner_exit_flush_timeout_still_task_dones_the_buffer() -> 
         sub.running = True
         sub._inflight.put_nowait(_make_msg(queue="orders"))  # the buffered row's unfinished task  # noqa: SLF001
 
-        async def _buffer_then_stop(row: OutboxInnerMessage, *, writer_conn: object, buffer: object = None) -> bool:
-            del writer_conn
-            typing.cast("list[_PendingFlush]", buffer).append(_PendingFlush(row=row, event="acked", tags={}))
+        async def _buffer_then_stop(row: OutboxInnerMessage, *, settlement: LeaseSettlement) -> bool:
+            assert await settlement.write_terminal(row, event="acked", tags={})
             sub.running = False  # exit the loop so the finally-block exit flush runs
             return True
 
         with (
-            patch("faststream_outbox.subscriber.usecase._FLUSH_ON_EXIT_TIMEOUT_SECONDS", 0.05),
+            patch("faststream_outbox.subscriber._settlement._FLUSH_ON_EXIT_TIMEOUT_SECONDS", 0.05),
             patch.object(sub, "dispatch_one", new=_buffer_then_stop),
         ):
             # Run via create_task so the timeout's cancellation stays within the task frame,
@@ -3296,7 +3302,7 @@ async def test_metrics_lease_lost_terminal_emits_recorder_event() -> None:
 
     async with test_broker:
         sub = next(iter(broker._subscribers))  # noqa: SLF001
-        await sub._flush_terminal(msg, writer_conn=None)  # noqa: SLF001
+        await LeaseSettlement(sub, writer_conn=None)._flush_terminal(msg)  # noqa: SLF001
 
     lease_events = [t for e, t in events if e == "lease_lost"]
     assert len(lease_events) == 1
@@ -3320,7 +3326,7 @@ async def test_metrics_lease_lost_retry_emits_recorder_event() -> None:
 
     async with test_broker:
         sub = next(iter(broker._subscribers))  # noqa: SLF001
-        await sub._flush_retry(msg, writer_conn=None)  # noqa: SLF001
+        await LeaseSettlement(sub, writer_conn=None)._flush_retry(msg)  # noqa: SLF001
 
     lease_events = [t for e, t in events if e == "lease_lost"]
     assert len(lease_events) == 1
@@ -3780,7 +3786,7 @@ async def test_flush_terminal_builds_dlq_payload_when_failure_reason_set() -> No
     with patch.object(fake, "delete_with_lease", new=AsyncMock(return_value=True)) as spy:
         async with test_broker:
             sub = next(iter(broker._subscribers))  # noqa: SLF001
-            await sub._flush_terminal(msg, writer_conn=None)  # noqa: SLF001
+            await LeaseSettlement(sub, writer_conn=None)._flush_terminal(msg)  # noqa: SLF001
 
     spy.assert_awaited_once()
     assert spy.await_args is not None
@@ -3800,7 +3806,7 @@ async def test_flush_terminal_no_dlq_payload_on_ack_path() -> None:
     with patch.object(fake, "delete_with_lease", new=AsyncMock(return_value=True)) as spy:
         async with test_broker:
             sub = next(iter(broker._subscribers))  # noqa: SLF001
-            await sub._flush_terminal(msg, writer_conn=None)  # noqa: SLF001
+            await LeaseSettlement(sub, writer_conn=None)._flush_terminal(msg)  # noqa: SLF001
 
     spy.assert_awaited_once()
     assert spy.await_args is not None
@@ -3823,7 +3829,7 @@ async def test_flush_terminal_no_dlq_payload_when_dlq_unconfigured() -> None:
     with patch.object(fake, "delete_with_lease", new=AsyncMock(return_value=True)) as spy:
         async with test_broker:
             sub = next(iter(broker._subscribers))  # noqa: SLF001
-            await sub._flush_terminal(msg, writer_conn=None)  # noqa: SLF001
+            await LeaseSettlement(sub, writer_conn=None)._flush_terminal(msg)  # noqa: SLF001
 
     spy.assert_awaited_once()
     assert spy.await_args is not None
@@ -3842,7 +3848,7 @@ async def test_flush_terminal_emits_dlq_written_metric_after_successful_delete()
     with patch.object(fake, "delete_with_lease", new=AsyncMock(return_value=True)):
         async with test_broker:
             sub = next(iter(broker._subscribers))  # noqa: SLF001
-            await sub._flush_terminal(msg, writer_conn=None)  # noqa: SLF001
+            await LeaseSettlement(sub, writer_conn=None)._flush_terminal(msg)  # noqa: SLF001
 
     dlq_events = [t for e, t in events if e == "dlq_written"]
     assert len(dlq_events) == 1
@@ -3863,7 +3869,7 @@ async def test_flush_terminal_does_not_emit_dlq_written_on_lease_lost() -> None:
     with patch.object(fake, "delete_with_lease", new=AsyncMock(return_value=False)):
         async with test_broker:
             sub = next(iter(broker._subscribers))  # noqa: SLF001
-            await sub._flush_terminal(msg, writer_conn=None)  # noqa: SLF001
+            await LeaseSettlement(sub, writer_conn=None)._flush_terminal(msg)  # noqa: SLF001
 
     assert not any(e == "dlq_written" for e, _ in events)
     assert [e for e, _ in events if e == "lease_lost"]
@@ -3881,7 +3887,7 @@ async def test_flush_terminal_dlq_payload_includes_repr_of_exception() -> None:
     with patch.object(fake, "delete_with_lease", new=AsyncMock(return_value=True)) as spy:
         async with test_broker:
             sub = next(iter(broker._subscribers))  # noqa: SLF001
-            await sub._flush_terminal(msg, writer_conn=None)  # noqa: SLF001
+            await LeaseSettlement(sub, writer_conn=None)._flush_terminal(msg)  # noqa: SLF001
 
     assert spy.await_args is not None
     payload = spy.await_args.kwargs["dlq_payload"]
@@ -3900,7 +3906,7 @@ async def test_flush_terminal_dlq_payload_last_exception_none_when_no_exc() -> N
     with patch.object(fake, "delete_with_lease", new=AsyncMock(return_value=True)) as spy:
         async with test_broker:
             sub = next(iter(broker._subscribers))  # noqa: SLF001
-            await sub._flush_terminal(msg, writer_conn=None)  # noqa: SLF001
+            await LeaseSettlement(sub, writer_conn=None)._flush_terminal(msg)  # noqa: SLF001
 
     assert spy.await_args is not None
     payload = spy.await_args.kwargs["dlq_payload"]
@@ -3925,7 +3931,7 @@ async def test_flush_terminal_dlq_payload_truncates_long_exception_repr() -> Non
     with patch.object(fake, "delete_with_lease", new=AsyncMock(return_value=True)) as spy:
         async with test_broker:
             sub = next(iter(broker._subscribers))  # noqa: SLF001
-            await sub._flush_terminal(msg, writer_conn=None)  # noqa: SLF001
+            await LeaseSettlement(sub, writer_conn=None)._flush_terminal(msg)  # noqa: SLF001
 
     assert spy.await_args is not None
     rendered = spy.await_args.kwargs["dlq_payload"]["last_exception"]
@@ -3946,7 +3952,7 @@ async def test_flush_terminal_dlq_payload_short_exception_not_truncated() -> Non
     with patch.object(fake, "delete_with_lease", new=AsyncMock(return_value=True)) as spy:
         async with test_broker:
             sub = next(iter(broker._subscribers))  # noqa: SLF001
-            await sub._flush_terminal(msg, writer_conn=None)  # noqa: SLF001
+            await LeaseSettlement(sub, writer_conn=None)._flush_terminal(msg)  # noqa: SLF001
 
     assert spy.await_args is not None
     assert spy.await_args.kwargs["dlq_payload"]["last_exception"] == repr(ValueError("short message"))
@@ -4324,13 +4330,13 @@ async def test_every_buffered_row_is_closed_by_one_event_with_a_duration(delete_
         sub = next(iter(broker._subscribers))  # noqa: SLF001
         sub._inflight.put_nowait(msg)  # noqa: SLF001
         sub._inflight.get_nowait()  # noqa: SLF001
-        buffer: list = []
-        assert await sub.dispatch_one(msg, writer_conn=None, buffer=buffer)
+        settlement = LeaseSettlement(sub, batch=True)
+        assert await sub.dispatch_one(msg, settlement=settlement)
         with patch.object(fake, "delete_batch_with_lease", new=mock):
             if delete_fails:
                 with pytest.raises(RuntimeError):
-                    await sub._flush_buffer(buffer, writer_conn=None)  # noqa: SLF001
+                    await settlement.flush()
             else:
-                await sub._flush_buffer(buffer, writer_conn=None)  # noqa: SLF001
+                await settlement.flush()
 
     _assert_dispatch_closed_once(events)

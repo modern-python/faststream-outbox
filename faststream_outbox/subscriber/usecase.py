@@ -7,7 +7,6 @@ Fetch and terminal writes borrow connections from the engine for each operation.
 """
 
 import asyncio
-import dataclasses
 import functools
 import logging
 import random
@@ -26,10 +25,11 @@ from faststream.specification.asyncapi.utils import resolve_payloads
 from faststream.specification.schema import Message, Operation, SubscriberSpec
 from typing_extensions import override
 
-from faststream_outbox.message import ENVELOPE_MANAGED_HEADERS, OutboxInnerMessage, Retry, Terminal
+from faststream_outbox.message import ENVELOPE_MANAGED_HEADERS, OutboxInnerMessage
 from faststream_outbox.parser.parser import OutboxParser
 from faststream_outbox.publisher.fake import OutboxFakePublisher
 from faststream_outbox.response import OutboxResponse, _OutboxConfigError
+from faststream_outbox.subscriber._settlement import LeaseSettlement
 from faststream_outbox.subscriber.config import OutboxSubscriberConfig, OutboxSubscriberSpecificationConfig
 
 
@@ -42,29 +42,7 @@ _BACKOFF_RESET_THRESHOLD_SECONDS = 60.0
 # (anyio.move_on_after(None) has deadline=inf), so the drain path clamps to this.
 # Mirrors OutboxBroker/OutboxRouter's graceful_timeout=15.0 default.
 _DEFAULT_DRAIN_TIMEOUT_SECONDS = 15.0
-# Cap the best-effort buffer flush on worker exit so a wedged connection at drain
-# timeout cannot extend stop() past its budget; on timeout the rows fall back to
-# lease-expiry redelivery (the same fate as any in-flight row on a drain timeout).
-_FLUSH_ON_EXIT_TIMEOUT_SECONDS = 2.0
 
-
-@dataclasses.dataclass(slots=True)
-class _PendingFlush:
-    """A batchable terminal delete awaiting its batch flush, with the metric to emit once it lands."""
-
-    row: OutboxInnerMessage
-    event: str
-    tags: dict[str, typing.Any]
-
-
-# Cap for the ``last_exception`` string written to the DLQ. Some exceptions carry
-# huge payloads (validation errors with the full request body, asyncpg ``DataError``
-# with the rejected row, etc.). An unbounded ``repr`` would extend the writer
-# round-trip on a poison row by hundreds of ms and bloat the DLQ table. 8 KiB is
-# generous enough to keep tracebacks and structured detail intact while bounding
-# worst-case write cost. Truncation appends ``…[truncated]``.
-_LAST_EXCEPTION_MAX_CHARS = 8192
-_TRUNCATION_SUFFIX = "…[truncated]"
 
 _UNSUPPORTED_PEEK_MSG = (
     "OutboxBroker does not support get_one() / async iteration. "
@@ -79,31 +57,6 @@ def _compute_backoff(attempt: int, ceiling: float, *, base: float = 1.0) -> floa
     *attempt* is 1-based — the first attempt sleeps ~``base * U(0.5, 1.5)``.
     """
     return min(base * (2.0 ** (attempt - 1)) * random.uniform(0.5, 1.5), ceiling)  # noqa: S311
-
-
-def _truncate_str(rendered: str) -> str:
-    """Bound *rendered* to ``_LAST_EXCEPTION_MAX_CHARS``, appending ``…[truncated]`` if cut."""
-    if len(rendered) <= _LAST_EXCEPTION_MAX_CHARS:
-        return rendered
-    keep = _LAST_EXCEPTION_MAX_CHARS - len(_TRUNCATION_SUFFIX)
-    return rendered[:keep] + _TRUNCATION_SUFFIX
-
-
-def _render_last_exception(
-    exc: BaseException | None,
-    renderer: "Callable[[BaseException], str | None] | None",
-) -> str | None:
-    """Render *exc* for the DLQ ``last_exception`` column, then bound its length.
-
-    Default (``renderer is None``) is ``repr(exc)`` — full forensic detail. A deployment
-    handling PII can pass ``last_exception_renderer`` to redact (e.g. ``type(exc).__name__``)
-    or drop it entirely (return ``None``) so payload/credential-bearing reprs never land in
-    the audit table (F3-01). The custom renderer's output is still length-capped.
-    """
-    if exc is None:
-        return None
-    rendered = renderer(exc) if renderer is not None else repr(exc)
-    return None if rendered is None else _truncate_str(rendered)
 
 
 if typing.TYPE_CHECKING:
@@ -205,13 +158,6 @@ class OutboxSubscriber(TasksMixin, SubscriberUsecase[OutboxInnerMessage]):
 
     def _base_tags(self, queue: str) -> dict[str, typing.Any]:
         return {"queue": queue, "subscriber": self._call_name}
-
-    @staticmethod
-    def _with_exception_type(tags: dict[str, typing.Any], row: OutboxInnerMessage) -> dict[str, typing.Any]:
-        """Add the ``exception_type`` tag iff the row captured a handler exception (terminal/retry metrics)."""
-        if row.last_exception is not None:
-            tags["exception_type"] = type(row.last_exception).__name__
-        return tags
 
     def _emit_metric(self, event: str, tags: Mapping[str, typing.Any]) -> None:
         try:
@@ -408,22 +354,15 @@ class OutboxSubscriber(TasksMixin, SubscriberUsecase[OutboxInnerMessage]):
                 await anyio.sleep(_compute_backoff(error_attempt, _BACKOFF_MAX_SECONDS))
 
     async def _worker_inner(self, *, writer_conn: "AsyncConnection | None" = None) -> None:
-        """Pull rows, dispatch each, and flush the batched-delete buffer when full or idle.
-
-        ``task_done`` is called here for inline/skipped rows and inside ``_flush_buffer`` for
-        buffered rows, so ``_inflight.join()`` (the drain barrier in ``stop()``) waits for the
-        actual delete, not merely for dispatch.
-        """
-        buffer: list[_PendingFlush] = []
-        batch_size = self._config.terminal_flush_batch_size
-        max_buffer_age = self._config.lease_ttl_seconds / 2
+        """Dispatch claimed rows and flush completed writes when due or idle."""
+        settlement = LeaseSettlement(self, writer_conn=writer_conn, batch=True)
         try:
             while self.running:
-                if buffer:
+                if settlement.has_pending:
                     try:
                         row = self._inflight.get_nowait()
                     except asyncio.QueueEmpty:
-                        await self._flush_buffer(buffer, writer_conn=writer_conn)
+                        await settlement.flush()
                         row = await self._inflight.get()
                 else:
                     row = await self._inflight.get()
@@ -431,7 +370,7 @@ class OutboxSubscriber(TasksMixin, SubscriberUsecase[OutboxInnerMessage]):
                     self._wake_fetch()
                 buffered = False
                 try:
-                    buffered = await self.dispatch_one(row, writer_conn=writer_conn, buffer=buffer)
+                    buffered = await self.dispatch_one(row, settlement=settlement)
                 except _OutboxConfigError as e:
                     # P18: a config error (e.g. OutboxResponse + foreign publisher) is not a
                     # connection failure. Letting it propagate to _run_with_reconnect would tear
@@ -446,29 +385,17 @@ class OutboxSubscriber(TasksMixin, SubscriberUsecase[OutboxInnerMessage]):
                 finally:
                     if not buffered:
                         self._inflight.task_done()
-                if buffer and (
-                    len(buffer) >= batch_size or time.monotonic() - buffer[0].row.claimed_at_monotonic >= max_buffer_age
-                ):
-                    await self._flush_buffer(buffer, writer_conn=writer_conn)
+                if settlement.flush_due:
+                    await settlement.flush()
         finally:
-            # Bounded best-effort flush of completed-but-unflushed rows on exit. Reachable
-            # on a drain timeout (a graceful stop empties the buffer via the idle flush
-            # before join() returns), and on a mid-operation inline retry/DLQ flush error
-            # while the buffer already holds batched rows (the error propagates here and
-            # the outer loop retries). asyncio.timeout caps a wedged DELETE
-            # so cancellation can't hang stop(); TimeoutError (and any flush error) is
-            # suppressed and the rows fall back to lease-expiry redelivery.
-            if buffer:
-                with suppress(Exception):
-                    async with asyncio.timeout(_FLUSH_ON_EXIT_TIMEOUT_SECONDS):
-                        await self._flush_buffer(buffer, writer_conn=writer_conn)
+            await settlement.flush_on_exit()
 
     async def dispatch_one(  # linear pipeline: guard, consume, branch on outcome, flush
         self,
         row: OutboxInnerMessage,
         *,
         writer_conn: "AsyncConnection | None" = None,
-        buffer: "list[_PendingFlush] | None" = None,
+        settlement: LeaseSettlement | None = None,
     ) -> bool:
         """Run a single already-leased row through the full consume pipeline.
 
@@ -481,23 +408,20 @@ class OutboxSubscriber(TasksMixin, SubscriberUsecase[OutboxInnerMessage]):
         to the worker loop for backoff. Synchronous fake dispatch logs and swallows them.
 
         Returns True iff the row was buffered for batched flush (its ``task_done``/metric
-        are deferred to :meth:`_flush_buffer`); False when handled inline (flushed here, or
+        are deferred until settlement flushes); False when handled inline (flushed here, or
         skipped).
         """
+        if settlement is None:
+            settlement = LeaseSettlement(self, writer_conn=writer_conn)
         logger = self._outer_config.logger.logger.logger if self._outer_config.logger else None
         row.retry_strategy = self._config.retry_strategy
         base = self._base_tags(row.queue)
         if not row.allow_delivery(max_deliveries=self._config.max_deliveries, logger=logger):
-            # P17: the metric fires only when the delete lands — inline via _flush_or_buffer,
-            # or deferred via _flush_buffer. A lease-lost delete (rowcount 0 → redelivered)
-            # emits ``lease_lost`` instead, so emitting nacked_terminal here too would double-count.
             tags = {**base, "deliveries_count": row.deliveries_count, "reason": "max_deliveries"}
-            return await self._flush_or_buffer(
+            return await settlement.write_terminal(
                 row,
                 event="nacked_terminal",
                 tags=tags,
-                buffer=buffer,
-                writer_conn=writer_conn,
             )
         # AckPolicy middleware catches handler exceptions; _CaptureExceptionMiddleware
         # stashes exc onto row.last_exception before nack runs, so retry strategies
@@ -517,10 +441,10 @@ class OutboxSubscriber(TasksMixin, SubscriberUsecase[OutboxInnerMessage]):
         except _OutboxConfigError:
             # A programming guard tripped after the handler ran. Write the outcome the ack
             # middleware recorded, then re-raise: sync test dispatch surfaces it from
-            # outbox.publish, and _worker_inner logs it at ERROR. Inline (buffer=None),
+            # outbox.publish, and _worker_inner logs it at ERROR. Settle inline,
             # because a buffered row would be task_done'd twice once the error unwinds.
             row.handler_duration_seconds = time.perf_counter() - start_perf
-            await self._write_outcome(row, base, buffer=None, writer_conn=writer_conn)
+            await settlement.write_outcome(row, base, inline=True)
             raise
         except Exception as e:  # noqa: BLE001
             # No ack/nack metric here: the row was never marked terminal/retry, so
@@ -536,161 +460,7 @@ class OutboxSubscriber(TasksMixin, SubscriberUsecase[OutboxInnerMessage]):
             self._emit_dispatch_abandoned(row)
             return False
         row.handler_duration_seconds = time.perf_counter() - start_perf
-        return await self._write_outcome(row, base, buffer=buffer, writer_conn=writer_conn)
-
-    async def _write_outcome(
-        self,
-        row: OutboxInnerMessage,
-        base: dict[str, typing.Any],
-        *,
-        buffer: "list[_PendingFlush] | None",
-        writer_conn: "AsyncConnection | None",
-    ) -> bool:
-        """Write the outcome recorded during consume and emit its metric. Returns True iff buffered."""
-        logger = self._outer_config.logger.logger.logger if self._outer_config.logger else None
-        # Shutdown race: SubscriberUsecase.consume() returns None without invoking
-        # process_message when self.running has been flipped to False by stop().
-        # Detecting that here lets us preserve the row instead of falling through
-        # to assert_state_set → reject() → _safe_flush → DELETE. The row's lease
-        # expires after lease_ttl_seconds and is reclaimed on next start.
-        if not row.state_set and not self.running:
-            self._emit_dispatch_abandoned(row)
-            return False
-        await row.assert_state_set(logger)
-        common = {**base, "deliveries_count": row.deliveries_count, "duration_seconds": row.handler_duration_seconds}
-        # Match on the disjoint ``Outcome`` variant recorded by ack/nack/reject:
-        # Terminal -> nacked_terminal (delete + DLQ), Retry -> reschedule, Ack -> delete.
-        # The variants are mutually exclusive, so there is no ordering dependence between
-        # the arms (e.g. a manual ``msg.reject()`` records ``Terminal("rejected")``
-        # directly, independent of ``last_exception``).
-        outcome = row.outcome
-        if isinstance(outcome, Terminal):
-            tags = self._with_exception_type({**common, "reason": outcome.reason}, row)
-            event = "nacked_terminal"
-        elif isinstance(outcome, Retry):
-            retry_tags = self._with_exception_type({**common, "next_delay_seconds": outcome.delay_seconds}, row)
-            # Retry is a per-row UPDATE -- never batched. Flush inline.
-            # P17: emit only after the flush lands; a lease-lost update emits lease_lost instead.
-            if await self._safe_flush(row, terminal=False, writer_conn=writer_conn):
-                self._emit_metric("nacked_retried", retry_tags)
-            return False
-        else:  # Ack (assert_state_set guaranteed outcome is set, so this is Ack, never None)
-            event, tags = "acked", common
-        # Terminal delete: batch it if batchable, else flush inline. P17 holds either way —
-        # the metric fires only when the delete lands (inline here, or deferred in _flush_buffer).
-        return await self._flush_or_buffer(
-            row,
-            event=event,
-            tags=tags,
-            buffer=buffer,
-            writer_conn=writer_conn,
-        )
-
-    async def _safe_flush(
-        self,
-        row: OutboxInnerMessage,
-        *,
-        terminal: bool,
-        writer_conn: "AsyncConnection | None",
-    ) -> bool:
-        """Write an outcome and report whether it landed under the current lease."""
-        flush = self._flush_terminal if terminal else self._flush_retry
-        try:
-            return await flush(row, writer_conn=writer_conn)
-        except BaseException as e:
-            self._emit_dispatch_abandoned(row)
-            if not isinstance(e, Exception) or writer_conn is not None or self._client.engine is not None:
-                raise
-            self._log(
-                log_level=logging.ERROR,
-                message=f"Outbox terminal-flush error (swallowed; no writer connection): {e!r}",
-                exc_info=e,
-            )
-            return False
-
-    async def _flush_or_buffer(
-        self,
-        row: OutboxInnerMessage,
-        *,
-        event: str,
-        tags: dict[str, typing.Any],
-        buffer: "list[_PendingFlush] | None",
-        writer_conn: "AsyncConnection | None",
-    ) -> bool:
-        """Buffer a batchable terminal delete, or flush it inline. Returns True iff buffered.
-
-        Batchable = plain terminal DELETE (no DLQ payload) with batching enabled and a real
-        buffer (worker path). Otherwise flush inline exactly as before and emit the metric
-        here. When buffered, the metric is deferred to :meth:`_flush_buffer`.
-        """
-        if buffer is not None and self._config.terminal_flush_batch_size > 1 and not self._terminal_has_dlq(row):
-            buffer.append(_PendingFlush(row=row, event=event, tags=tags))
-            return True
-        if await self._safe_flush(row, terminal=True, writer_conn=writer_conn):
-            self._emit_metric(event, tags)
-        return False
-
-    async def _flush_buffer(
-        self,
-        buffer: "list[_PendingFlush]",
-        *,
-        writer_conn: "AsyncConnection | None",
-    ) -> None:
-        """Delete all buffered rows in one statement, emit their per-row metrics, task_done each.
-
-        On DB error OR cancellation (the bounded exit-flush timeout), task_done every buffered
-        row (so ``_inflight.join()`` can't hang), clear the buffer, and re-raise so
-        ``_worker_loop`` backs off; the undeleted rows keep their leases and
-        redeliver via lease expiry.
-        """
-        if not buffer:
-            return
-        pairs = [(p.row.id, p.row.acquired_token) for p in buffer if p.row.acquired_token is not None]
-        try:
-            async with self._operation_connection(writer_conn) as conn:
-                deleted = await self._bounded(conn, self._client.delete_batch_with_lease(conn, pairs))
-        except BaseException:  # incl. CancelledError from the exit-flush timeout: balance task_done before re-raising
-            for pending in buffer:
-                self._emit_dispatch_abandoned(pending.row)
-                self._inflight.task_done()
-            buffer.clear()
-            raise
-        for pending in buffer:
-            if (pending.row.id, pending.row.acquired_token) in deleted:
-                self._emit_metric(pending.event, pending.tags)
-            else:
-                self._emit_lease_lost(pending.row, phase="terminal")
-            self._inflight.task_done()
-        buffer.clear()
-
-    def _emit_lease_lost(self, row: OutboxInnerMessage, *, phase: str) -> None:
-        """Log + record the ``lease_lost`` event shared by the terminal and retry flush paths.
-
-        A terminal/retry write that finds ``rowcount == 0`` means a newer fetch reclaimed
-        the row (its lease expired mid-handler) — the row will be redelivered, so the
-        caller must NOT also emit an acked/nacked metric (P17). Both flush paths report
-        this identically apart from ``phase`` (``"terminal"`` | ``"retry"``).
-        """
-        self._log(
-            log_level=logging.WARNING,
-            message=f"Outbox row {row} lease expired before {phase} write; skipping",
-            extra={
-                "event": "lease_lost",
-                "phase": phase,
-                "row_id": row.id,
-                "queue": row.queue,
-                "deliveries_count": row.deliveries_count,
-            },
-        )
-        tags: dict[str, typing.Any] = {
-            **self._base_tags(row.queue),
-            "phase": phase,
-            "row_id": row.id,
-            "deliveries_count": row.deliveries_count,
-        }
-        if row.handler_duration_seconds is not None:
-            tags["duration_seconds"] = row.handler_duration_seconds
-        self._emit_metric("lease_lost", tags)
+        return await settlement.write_outcome(row, base)
 
     def _emit_dispatch_abandoned(self, row: OutboxInnerMessage) -> None:
         """Record a dispatched row left to lease expiry without an outcome write, closing its ``dispatched``."""
@@ -704,81 +474,6 @@ class OutboxSubscriber(TasksMixin, SubscriberUsecase[OutboxInnerMessage]):
                 "duration_seconds": row.handler_duration_seconds,
             },
         )
-
-    def _terminal_has_dlq(self, row: OutboxInnerMessage) -> bool:
-        """Report whether this terminal row must write a DLQ audit copy (a CTE, not a plain DELETE)."""
-        return row.terminal_failure_reason is not None and self._outer_config.dlq_table is not None
-
-    async def _flush_terminal(
-        self,
-        row: OutboxInnerMessage,
-        *,
-        writer_conn: "AsyncConnection | None",
-    ) -> bool:
-        if row.acquired_token is None:
-            return False
-        # Build the DLQ payload only when this row is terminal-by-failure AND the
-        # broker is configured with a DLQ table. Success-by-ack rows reach this
-        # method too (routed here as a plain terminal delete) but carry
-        # ``terminal_failure_reason is None`` and must not land in the DLQ.
-        dlq_payload: dict[str, typing.Any] | None = None
-        if row.terminal_failure_reason is not None and self._outer_config.dlq_table is not None:
-            dlq_payload = {
-                "failure_reason": row.terminal_failure_reason,
-                "last_exception": _render_last_exception(
-                    row.last_exception,
-                    self._outer_config.last_exception_renderer,
-                ),
-            }
-        async with self._operation_connection(writer_conn) as conn:
-            deleted = await self._bounded(
-                conn,
-                self._client.delete_with_lease(conn, row.id, row.acquired_token, dlq_payload=dlq_payload),
-            )
-        if not deleted:
-            self._emit_lease_lost(row, phase="terminal")
-            return False
-        if dlq_payload is not None:
-            # P34: omit exception_type when there's no exception (e.g. max_deliveries)
-            # rather than emitting it as None, matching the nacked_terminal convention.
-            dlq_tags: dict[str, typing.Any] = {
-                **self._base_tags(row.queue),
-                "deliveries_count": row.deliveries_count,
-                "failure_reason": row.terminal_failure_reason,
-            }
-            if row.last_exception is not None:
-                dlq_tags["exception_type"] = type(row.last_exception).__name__
-            self._emit_metric("dlq_written", dlq_tags)
-        return True
-
-    async def _flush_retry(
-        self,
-        row: OutboxInnerMessage,
-        *,
-        writer_conn: "AsyncConnection | None",
-    ) -> bool:
-        if row.acquired_token is None or row.pending_delay_seconds is None:
-            return False
-        # P19: first_attempt_at / last_attempt_at are the worker's clock; next_attempt_at
-        # is computed server-side (now() + delay) inside mark_pending_with_lease, so the
-        # reschedule time stays clock-skew-immune even though these audit timestamps don't.
-        async with self._operation_connection(writer_conn) as conn:
-            updated = await self._bounded(
-                conn,
-                self._client.mark_pending_with_lease(
-                    conn,
-                    row.id,
-                    row.acquired_token,
-                    delay_seconds=row.pending_delay_seconds,
-                    attempts_count=row.attempts_count,
-                    first_attempt_at=row.first_attempt_at,  # ty: ignore[invalid-argument-type]
-                    last_attempt_at=row.last_attempt_at,  # ty: ignore[invalid-argument-type]
-                ),
-            )
-        if not updated:
-            self._emit_lease_lost(row, phase="retry")
-            return False
-        return True
 
     @override
     async def get_one(self, *, timeout: float = 5.0) -> typing.NoReturn:
