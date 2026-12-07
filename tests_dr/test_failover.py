@@ -5,7 +5,7 @@ import json
 import os
 import socket
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 
 import asyncpg
 import pytest
@@ -128,6 +128,51 @@ async def _promote_replica() -> None:
         await replica.close()
 
 
+async def _publish_until_accepted(publish: Callable[[int], Awaitable[None]], n: int, deadline: float) -> None:
+    while True:
+        try:
+            async with asyncio.timeout(PUBLISH_ATTEMPT_TIMEOUT_SECONDS):
+                await publish(n)
+        except Exception:
+            if time.monotonic() > deadline:
+                raise
+            await asyncio.sleep(0.5)
+        else:
+            return
+
+
+async def _interrupt_pending_delete(
+    fail_primary: Callable[[], Awaitable[None]], release_marker: asyncio.Event
+) -> float:
+    primary = await asyncpg.connect(PRIMARY_DSN)
+    try:
+        await primary.execute("BEGIN")
+        await primary.fetch("SELECT id FROM dr_outbox WHERE queue = $1 FOR UPDATE", QUEUE)
+        release_marker.set()
+        await _wait_replica_caught_up()
+        async with asyncio.timeout(5):
+            while not await primary.fetchval(  # noqa: ASYNC110
+                "SELECT EXISTS (SELECT FROM pg_stat_activity WHERE wait_event_type = 'Lock' "
+                "AND query LIKE 'DELETE FROM dr_outbox%')"
+            ):
+                await asyncio.sleep(0.01)
+
+        failed_at = time.monotonic()
+        await fail_primary()
+        await _promote_replica()
+        return failed_at
+    finally:
+        primary.terminate()
+
+
+async def _assert_promoted_outbox_empty() -> None:
+    replica = await asyncpg.connect(REPLICA_DSN)
+    try:
+        assert await replica.fetchval("SELECT count(*) FROM dr_outbox") == 0
+    finally:
+        await replica.close()
+
+
 @pytest.mark.parametrize("fail_primary", [_kill_primary, _blackhole_primary], ids=["kill", "blackhole"])
 async def test_subscriber_recovers_after_failover(fail_primary: Callable[[], Awaitable[None]]) -> None:
     rejected_standbys: list[str] = []
@@ -136,48 +181,55 @@ async def test_subscriber_recovers_after_failover(fail_primary: Callable[[], Awa
     table = make_outbox_table(metadata, table_name="dr_outbox")
     async with engine.begin() as conn:
         await conn.run_sync(metadata.create_all)
-    broker = OutboxBroker(engine, outbox_table=table)
+    acked = 0
+
+    def record(event: str, tags: Mapping[str, object]) -> None:  # noqa: ARG001
+        nonlocal acked
+        if event == "acked":
+            acked += 1
+
+    broker = OutboxBroker(engine, outbox_table=table, metrics_recorder=record)
     sessions = async_sessionmaker(engine, expire_on_commit=False)
     handled_at: dict[int, float] = {}
     deliveries: list[int] = []
 
-    @broker.subscriber(QUEUE, query_timeout_seconds=QUERY_TIMEOUT_SECONDS)
+    marker = -1
+    marker_handling = asyncio.Event()
+    release_marker = asyncio.Event()
+
+    @broker.subscriber(
+        QUEUE,
+        max_workers=4,
+        fetch_batch_size=16,
+        terminal_flush_batch_size=16,
+        lease_ttl_seconds=15,
+        query_timeout_seconds=QUERY_TIMEOUT_SECONDS,
+    )
     async def handle(body: dict[str, int]) -> None:
         deliveries.append(body["n"])
         handled_at.setdefault(body["n"], time.monotonic())
+        if body["n"] == marker:
+            marker_handling.set()
+            await release_marker.wait()
 
     async def publish(n: int) -> None:
         async with sessions() as session, session.begin():
             await broker.publish({"n": n}, queue=QUEUE, session=session)
 
-    async def publish_until_accepted(n: int, deadline: float) -> None:
-        while True:
-            try:
-                async with asyncio.timeout(PUBLISH_ATTEMPT_TIMEOUT_SECONDS):
-                    await publish(n)
-            except Exception:
-                if time.monotonic() > deadline:
-                    raise
-                await asyncio.sleep(0.5)
-            else:
-                return
-
     async with asyncio.timeout(TEST_BUDGET_SECONDS), broker:
         for n in range(BEFORE):
             await publish(n)
         await _wait_until(
-            lambda: len(handled_at) == BEFORE,
+            lambda: acked == BEFORE,
             deadline=time.monotonic() + 30,
             what="pre-failover messages",
         )
-        await _wait_replica_caught_up()
-
-        failed_at = time.monotonic()
-        await fail_primary()
-        await _promote_replica()
+        await publish(marker)
+        await marker_handling.wait()
+        failed_at = await _interrupt_pending_delete(fail_primary, release_marker)
         deadline = failed_at + RECOVERY_BUDGET_SECONDS
         for n in range(BEFORE, BEFORE + AFTER):
-            await publish_until_accepted(n, deadline)
+            await _publish_until_accepted(publish, n, deadline)
         publish_recovered = time.monotonic() - failed_at
         await _wait_until(
             lambda: all(n in handled_at for n in range(BEFORE, BEFORE + AFTER)),
@@ -186,11 +238,20 @@ async def test_subscriber_recovers_after_failover(fail_primary: Callable[[], Awa
         )
         subscriber_recovered = max(handled_at[n] for n in range(BEFORE, BEFORE + AFTER)) - failed_at
 
+        await _wait_until(
+            lambda: acked == BEFORE + AFTER + 1,
+            deadline=deadline,
+            what="settlement of all rows including the interrupted batch",
+        )
+        assert deliveries.count(marker) >= 2
+
         # Idle past max_fetch_interval so only a live LISTEN connection can deliver within 3s.
         await asyncio.sleep(12)
         await publish(BEFORE + AFTER)
         published_at = time.monotonic()
         await _wait_until(lambda: BEFORE + AFTER in handled_at, deadline=published_at + 3, what="NOTIFY wakeup")
+        await _wait_until(lambda: acked == BEFORE + AFTER + 2, deadline=deadline, what="final acknowledgement")
+        await _assert_promoted_outbox_empty()
         assert rejected_standbys, "no connect attempt reached the standby"
         assert await _standby_in_recovery()
 

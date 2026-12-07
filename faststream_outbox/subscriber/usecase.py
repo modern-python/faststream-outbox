@@ -30,7 +30,7 @@ from faststream_outbox.message import ENVELOPE_MANAGED_HEADERS, OutboxInnerMessa
 from faststream_outbox.parser.parser import OutboxParser
 from faststream_outbox.publisher.fake import OutboxFakePublisher
 from faststream_outbox.response import OutboxResponse, _OutboxConfigError
-from faststream_outbox.subscriber._settlement import LeaseSettlement
+from faststream_outbox.subscriber._settlement import LeaseSettlement, SharedLeaseSettlement
 from faststream_outbox.subscriber.config import OutboxSubscriberConfig, OutboxSubscriberSpecificationConfig
 
 
@@ -124,6 +124,7 @@ class OutboxSubscriber(TasksMixin, SubscriberUsecase[OutboxInnerMessage]):
         # Held for a whole claim (fetch plus enqueue), so stop() can wait out one that is running.
         self._claim_lock = asyncio.Lock()
         self._claim_result: asyncio.Future[int] | None = None
+        self._shared_settlement: SharedLeaseSettlement | None = None
         self._stop_task: asyncio.Task[None] | None = None
         # Frozen set of served queues for the O(1) NOTIFY-payload filter (P14); the
         # queue list is fixed per subscriber, so caching it here clarifies intent.
@@ -181,6 +182,11 @@ class OutboxSubscriber(TasksMixin, SubscriberUsecase[OutboxInnerMessage]):
         self._post_start()
         if not self.calls:
             return
+        if self._config.max_workers > 1 and self._config.terminal_flush_batch_size > 1:
+            self._shared_settlement = SharedLeaseSettlement(self)
+            self.add_task(
+                functools.partial(self._run_with_reconnect, name="settlement", inner=self._shared_settlement.run)
+            )
         for _ in range(self._config.max_workers):
             self.add_task(self._worker_loop)
 
@@ -240,6 +246,9 @@ class OutboxSubscriber(TasksMixin, SubscriberUsecase[OutboxInnerMessage]):
         # engine.dispose() races the teardown. return_exceptions swallows CancelledError.
         await asyncio.gather(*tasks, return_exceptions=True)
         self.tasks.clear()
+        if self._shared_settlement is not None:
+            self._shared_settlement.abandon_queued()
+            self._shared_settlement = None
         self._reset_inflight()
 
     def _reset_inflight(self) -> None:
@@ -400,7 +409,8 @@ class OutboxSubscriber(TasksMixin, SubscriberUsecase[OutboxInnerMessage]):
 
     async def _worker_inner(self, *, writer_conn: "AsyncConnection | None" = None) -> None:
         """Dispatch claimed rows and flush completed writes when due or idle."""
-        settlement = LeaseSettlement(self, writer_conn=writer_conn, batch=True)
+        shared = self._shared_settlement if writer_conn is None else None
+        settlement = shared or LeaseSettlement(self, writer_conn=writer_conn, batch=True)
         try:
             while self.running:
                 if settlement.has_pending:
