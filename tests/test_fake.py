@@ -988,6 +988,36 @@ async def test_shared_fetch_loop_bounds_concurrent_claims_and_serves_waiting_sub
         await _wait_until(lambda: started == queues, timeout=1.0)
 
 
+async def test_shared_fetch_notifications_leave_other_idle_subscribers_asleep() -> None:
+    polls: list[str] = []
+    delivered = asyncio.Event()
+    broker = _make_broker()
+
+    class RecordingFetchClient(FakeOutboxClient):
+        async def fetch(self, conn, queues, *, limit, lease_ttl_seconds):
+            polls.extend(queues)
+            return await super().fetch(conn, queues, limit=limit, lease_ttl_seconds=lease_ttl_seconds)
+
+    @broker.subscriber("target", min_fetch_interval=30.0, max_fetch_interval=30.0)
+    async def handle_target(body: str) -> None:
+        assert body == "message"
+        delivered.set()
+
+    @broker.subscriber("other", min_fetch_interval=30.0, max_fetch_interval=30.0)
+    async def handle_other(body: str) -> None: ...
+
+    test_broker = TestOutboxBroker(broker, run_loops=True)
+    test_broker.fake_client = RecordingFetchClient()
+    async with test_broker:
+        await _wait_until(lambda: set(polls) == {"target", "other"})
+        polls.clear()
+        payload, headers = encode_payload("message")
+        test_broker.feed("target", payload, headers=headers)
+        await asyncio.wait_for(delivered.wait(), timeout=1.0)
+
+    assert set(polls) == {"target"}
+
+
 async def test_loop_mode_fetch_loop_recovers_from_client_error(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("faststream_outbox._fetch_scheduler._BACKOFF_RESET_THRESHOLD_SECONDS", 0.0)
     first_poll = asyncio.Event()

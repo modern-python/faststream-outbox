@@ -42,6 +42,7 @@ from faststream_outbox import (
     make_outbox_table,
     outbox_autovacuum_ddl,
 )
+from faststream_outbox._fetch_scheduler import FetchScheduler, _ClaimState
 from faststream_outbox._listener import run_listener
 from faststream_outbox.annotations import OutboxMessage as AnnotatedOutboxMessage
 from faststream_outbox.broker import OutboxParamsStorage
@@ -73,6 +74,56 @@ from faststream_outbox.subscriber.usecase import (
     _PendingFlush,
 )
 from faststream_outbox.testing import FakeOutboxClient
+
+
+def test_fetch_deadlines_drop_superseded_entries_without_losing_live_deadlines() -> None:
+    broker = _make_broker()
+    first = broker.subscriber("first")
+    second = broker.subscriber("second")
+    scheduler = FetchScheduler()
+    first_state = _ClaimState()
+    second_state = _ClaimState()
+    scheduler._states.update({first: first_state, second: second_state})  # noqa: SLF001
+
+    scheduler._delay(second, second_state, 200.0)  # noqa: SLF001
+    for deadline in range(1, 150):
+        scheduler._delay(first, first_state, float(deadline))  # noqa: SLF001
+    scheduler._delay(first, first_state, 149.0)  # noqa: SLF001
+
+    assert len(scheduler._deadlines) <= 64  # noqa: SLF001
+    assert scheduler._promote_due(148.0) == 149.0  # noqa: SLF001
+    assert not scheduler._ready  # noqa: SLF001
+    assert scheduler._promote_due(149.0) == 200.0  # noqa: SLF001
+    assert list(scheduler._ready) == [first]  # noqa: SLF001
+    assert scheduler._promote_due(200.0) is None  # noqa: SLF001
+    assert list(scheduler._ready) == [first, second]  # noqa: SLF001
+
+
+def test_fetch_scheduler_revisits_ready_queue_after_bounded_pass() -> None:
+    broker = _make_broker()
+    scheduler = FetchScheduler()
+    for i in range(65):
+        sub = broker.subscriber(f"queue_{i}")
+        scheduler._ready[sub] = _ClaimState()  # noqa: SLF001
+
+    assert scheduler._schedule(10.0) == 10.0  # noqa: SLF001
+    assert scheduler._schedule(10.0) is None  # noqa: SLF001
+
+
+async def test_group_cancelled_before_start_resolves_subscriber_claims() -> None:
+    broker = _make_broker()
+    first = broker.subscriber("first")
+    second = broker.subscriber("second")
+    scheduler = FetchScheduler()
+    scheduler._states.update({first: _ClaimState(), second: _ClaimState()})  # noqa: SLF001
+    scheduler._start_group([first, second])  # noqa: SLF001
+    results = [first._claim_result, second._claim_result]  # noqa: SLF001
+    task = next(iter(scheduler._claims))  # noqa: SLF001
+    task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
+
+    assert all(result is not None and result.cancelled() for result in results)
+    assert first._claim_result is second._claim_result is None  # noqa: SLF001
 
 
 def test_outbox_broker_registered_in_test_broker_registry() -> None:
