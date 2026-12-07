@@ -39,15 +39,15 @@ why).
 | Your workload | Reach for | Why |
 |---|---|---|
 | Many rows to one queue in one transaction (bulk / `publish_batch`) | Nothing (NOTIFY dedup is automatic) | The redundant `pg_notify` round-trips are already gone; delivery is unchanged. |
-| High terminal throughput, idempotent handlers, few workers | `terminal_flush_batch_size` > 1 | Collapses per-message `DELETE`s into one per batch; reduces writes and connection checkouts during a backlog drain. |
+| High terminal throughput, idempotent handlers | `terminal_flush_batch_size` > 1 | Collapses per-message `DELETE`s into one per batch; reduces writes and connection checkouts during a backlog drain. |
 | Exactly-once-sensitive or low-volume queue | Leave `terminal_flush_batch_size=1` | Batching widens the crash-redelivery window, which is not worth it here. |
 | Table bloating / vacuum can't keep up under sustained churn | `outbox_autovacuum_ddl(...)`, and raise the throughput knob | Eligibility settings fire vacuum sooner; `vacuum_cost_delay` lets it keep pace. |
 | Need more parallel handler capacity | `max_workers` / `fetch_batch_size` | More concurrency, but mind the [connection budget](../usage/subscriber.md#connection-budget). |
 
 Single-publish-per-transaction workloads see no change from NOTIFY dedup (one row
 still emits one NOTIFY), but that NOTIFY rides in the INSERT's `RETURNING`, so it
-adds no round trip of its own. The batched-flush win is largest at low `max_workers`
-(where per-row deletes serialise) and narrows as worker parallelism rises.
+adds no round trip of its own. With multiple workers, one batch can settle rows
+completed by different workers of the same subscriber.
 
 ## The three levers
 
@@ -68,8 +68,8 @@ By default each processed row is deleted with its own `DELETE`, one round-trip
 per message, which is the throughput ceiling at low `max_workers`. Set
 `terminal_flush_batch_size` above `1` to coalesce completed rows into one
 `DELETE … RETURNING` per batch. The tradeoff is a wider crash-redelivery
-window: on an ungraceful crash, up to a full batch of already-handled rows are
-redelivered, so handlers must be idempotent. Enable it per subscriber for
+window. An ungraceful crash can leave already-handled rows eligible for redelivery
+when their leases expire, so handlers must be idempotent. Enable it per subscriber for
 high-throughput idempotent queues; leave it off otherwise. Full mechanics,
 lease-ceiling sizing, and backlog-depth effects are in
 [Batching terminal deletes](../usage/subscriber.md#batching-terminal-deletes).

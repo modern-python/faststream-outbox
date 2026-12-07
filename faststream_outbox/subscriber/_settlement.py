@@ -1,4 +1,4 @@
-"""Settle leased rows and buffer terminal deletes within a single worker."""
+"""Settle leased rows and batch terminal deletes."""
 
 import asyncio
 import dataclasses
@@ -7,6 +7,8 @@ import time
 import typing
 from collections.abc import Callable
 from contextlib import suppress
+
+from typing_extensions import override
 
 from faststream_outbox.message import OutboxInnerMessage, Retry, Terminal
 
@@ -19,6 +21,7 @@ if typing.TYPE_CHECKING:
 
 
 _FLUSH_ON_EXIT_TIMEOUT_SECONDS = 2.0
+_SHARED_FLUSH_DELAY_SECONDS = 0.002
 
 
 @dataclasses.dataclass(slots=True)
@@ -201,11 +204,14 @@ class LeaseSettlement:
         here. When buffered, the metric is deferred to :meth:`flush`.
         """
         if not inline and self._batch_size > 1 and not self._terminal_has_dlq(row):
-            self._pending.append(_PendingFlush(row=row, event=event, tags=tags))
+            await self._buffer(_PendingFlush(row=row, event=event, tags=tags))
             return True
         if await self._safe_flush(row, terminal=True):
             self._emit_metric(event, tags)
         return False
+
+    async def _buffer(self, pending: _PendingFlush) -> None:
+        self._pending.append(pending)
 
     async def flush(self) -> None:
         """Delete all buffered rows in one statement, emit their per-row metrics, task_done each.
@@ -215,7 +221,16 @@ class LeaseSettlement:
         ``_worker_loop`` backs off; the undeleted rows keep their leases and
         redeliver via lease expiry.
         """
-        buffer = self._pending
+        try:
+            await self._delete_buffer(self._pending)
+        finally:
+            self._pending.clear()
+
+    def _abandon(self, pending: _PendingFlush) -> None:
+        self._emit_dispatch_abandoned(pending.row)
+        self._task_done()
+
+    async def _delete_buffer(self, buffer: list[_PendingFlush]) -> None:
         if not buffer:
             return
         pairs = [(p.row.id, p.row.acquired_token) for p in buffer if p.row.acquired_token is not None]
@@ -224,9 +239,7 @@ class LeaseSettlement:
                 deleted = await self._bounded(conn, self._client.delete_batch_with_lease(conn, pairs))
         except BaseException:  # incl. CancelledError from the exit-flush timeout: balance task_done before re-raising
             for pending in buffer:
-                self._emit_dispatch_abandoned(pending.row)
-                self._task_done()
-            buffer.clear()
+                self._abandon(pending)
             raise
         for pending in buffer:
             if (pending.row.id, pending.row.acquired_token) in deleted:
@@ -234,7 +247,6 @@ class LeaseSettlement:
             else:
                 self._emit_lease_lost(pending.row, phase="terminal")
             self._task_done()
-        buffer.clear()
 
     def _emit_lease_lost(self, row: OutboxInnerMessage, *, phase: str) -> None:
         """Log + record the ``lease_lost`` event shared by the terminal and retry flush paths.
@@ -335,3 +347,57 @@ class LeaseSettlement:
             self._emit_lease_lost(row, phase="retry")
             return False
         return True
+
+
+class SharedLeaseSettlement(LeaseSettlement):
+    """Bound completed rows to one queued batch plus one batch being written."""
+
+    def __init__(self, subscriber: "OutboxSubscriber") -> None:
+        super().__init__(subscriber, batch=True)
+        self._completed: asyncio.Queue[tuple[float, _PendingFlush]] = asyncio.Queue(maxsize=self._batch_size)
+
+    @override
+    async def _buffer(self, pending: _PendingFlush) -> None:
+        deadline = min(
+            time.monotonic() + _SHARED_FLUSH_DELAY_SECONDS,
+            pending.row.claimed_at_monotonic + self._max_buffer_age,
+        )
+        try:
+            await self._completed.put((deadline, pending))
+        except asyncio.CancelledError:
+            self._emit_dispatch_abandoned(pending.row)
+            raise
+
+    async def run(self) -> None:
+        """Flush a full batch or one whose oldest row has reached its deadline."""
+        while True:
+            deadline, first = await self._completed.get()
+            self._completed.task_done()
+            batch = [first]
+            try:
+                while len(batch) < self._batch_size:
+                    try:
+                        pending_deadline, pending = self._completed.get_nowait()
+                    except asyncio.QueueEmpty:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            break
+                        async with asyncio.timeout(remaining):
+                            pending_deadline, pending = await self._completed.get()
+                    self._completed.task_done()
+                    batch.append(pending)
+                    deadline = min(deadline, pending_deadline)
+            except TimeoutError:
+                pass
+            except asyncio.CancelledError:
+                for pending in batch:
+                    self._abandon(pending)
+                raise
+            await self._delete_buffer(batch)
+
+    def abandon_queued(self) -> None:
+        """Retire queued rows after the writer and workers have finished."""
+        while not self._completed.empty():
+            _, pending = self._completed.get_nowait()
+            self._abandon(pending)
+            self._completed.task_done()

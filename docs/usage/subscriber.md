@@ -179,11 +179,14 @@ as a single `DELETE … WHERE (id, acquired_token) IN (…) RETURNING id`:
 async def handle(order: dict) -> None: ...
 ```
 
-A worker buffers completed rows and flushes when the buffer reaches
-`terminal_flush_batch_size`, when its inflight queue empties, or when the oldest
-buffered row was claimed half of `lease_ttl_seconds` ago. A lightly-loaded queue
-still flushes immediately and batching adds no latency; batching only engages
-under sustained load, and a buffered row is deleted before its lease can expire.
+With one worker, a partial batch flushes when the inflight queue empties or
+when its oldest row has used half its lease. With multiple workers, one writer
+coalesces completions across the subscriber. It starts a write when the batch
+is full, a completion has waited 2 ms, or a buffered row has used half its
+lease. A sparse subscriber with multiple workers can therefore wait about
+2 ms to start a partial batch. An active write or a database outage can delay
+the next write further. Retries and writes that include a DLQ record settle inline.
+
 Set `fetch_batch_size=None` to size claims for at least one terminal flush
 batch. This can improve backlog drain throughput when the default 10-row
 claim leaves terminal batches underfilled. Larger claims start more leases
@@ -198,21 +201,18 @@ without spending the extra [connection budget](#connection-budget) that more
 workers cost. The win is largest at low `max_workers` (where per-row deletes
 serialise) and narrows as worker parallelism rises.
 
-Read the tradeoff before enabling it. Batching holds completed-but-undeleted
-rows in memory until the flush. On a graceful stop the buffer is flushed
-(no redelivery). But on an ungraceful crash (SIGKILL / OOM / power loss),
-up to `terminal_flush_batch_size` rows that already ran their handler are
-redelivered when another replica reclaims them. The outbox is *already*
-at-least-once (handlers must be idempotent), so this is not a new failure
-class, only a wider window: from at most one at-risk row (per-row) to up to a
-full batch. Two further effects to size for:
+Batching holds completed rows in memory until the delete commits. Graceful
+shutdown waits for those writes within its drain budget. After a crash or an
+expired drain budget, completed rows that still exist can be redelivered when
+their leases expire. Handlers should be idempotent.
 
-- The outbox table shows completed-but-undeleted rows as still present until the
-  flush, so a backlog-depth query (or an autoscaler keyed on it) reads inflated
-  by up to `terminal_flush_batch_size × max_workers`.
-- Buffered rows hold their leases until the flush, so the lease ceiling grows to
-  `fetch_batch_size + max_workers × (terminal_flush_batch_size + 1)`; keep
-  `lease_ttl_seconds` sized against that.
+- A single worker holds up to `terminal_flush_batch_size` completed rows.
+- A shared writer holds up to `2 × terminal_flush_batch_size` completed rows
+  across the pending batch and the active write. Each worker can also hold
+  one row while handling it or waiting for buffer space.
+- When sizing the lease budget for multiple workers, allow for up to
+  `fetch_batch_size + max_workers + 2 × terminal_flush_batch_size` leased rows
+  in this subscriber. Backlog counts include completed rows until their delete commits.
 
 It is off by default (`terminal_flush_batch_size=1` is byte-for-byte the
 per-row path). Enable it per subscriber when the queue is high-throughput and
