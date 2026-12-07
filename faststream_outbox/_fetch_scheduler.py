@@ -7,7 +7,7 @@ import logging
 import typing
 from collections import OrderedDict, defaultdict
 from collections.abc import Iterable
-from contextlib import AsyncExitStack, suppress
+from contextlib import suppress
 from functools import partial
 from itertools import count
 
@@ -19,12 +19,6 @@ from faststream_outbox.subscriber.usecase import (
     OutboxSubscriber,
     _compute_backoff,
 )
-
-
-if typing.TYPE_CHECKING:
-    from sqlalchemy.ext.asyncio import AsyncConnection
-
-    from faststream_outbox.message import OutboxInnerMessage
 
 
 _MAX_CONCURRENT_CLAIMS = 8
@@ -211,7 +205,7 @@ class FetchScheduler:
             result = loop.create_future()
             results[sub] = result
             sub._claim_result = result  # noqa: SLF001
-        task = asyncio.create_task(_run_group_claim(results))
+        task = asyncio.create_task(OutboxSubscriber._claim_group(results))  # noqa: SLF001
         self._track_claim(task, results)
 
     def _track_claim(
@@ -264,47 +258,3 @@ class FetchScheduler:
         state.idle_until = now + _compute_backoff(
             state.idle_count, config.max_fetch_interval, base=config.min_fetch_interval
         )
-
-
-async def _run_group_claim(results: dict[OutboxSubscriber, asyncio.Future[int]]) -> None:
-    """Hold claim locks through enqueue and resolve the future for each subscriber."""
-    try:
-        async with AsyncExitStack() as locks:
-            for sub in results:
-                await locks.enter_async_context(sub._claim_lock)  # noqa: SLF001
-            active = [sub for sub, result in results.items() if not result.cancelled() and sub._can_claim]  # noqa: SLF001
-            if active:
-                await _fetch_and_enqueue_group(active, results)
-    except Exception as exc:  # noqa: BLE001
-        for result in results.values():
-            if not result.done():
-                result.set_exception(exc)
-    finally:
-        for result in results.values():
-            if not result.done():
-                result.cancel()
-
-
-async def _fetch_and_enqueue_group(
-    subscribers: list[OutboxSubscriber], results: dict[OutboxSubscriber, asyncio.Future[int]]
-) -> None:
-    strictest = min(subscribers, key=lambda sub: sub._config.query_timeout)  # noqa: SLF001
-    client = typing.cast("OutboxClient", strictest._client)  # noqa: SLF001
-    requests = [(sub._served_queues, sub._free_slots) for sub in subscribers]  # noqa: SLF001
-    async with strictest._operation_connection() as conn:  # noqa: SLF001
-        rows = await strictest._bounded(  # noqa: SLF001
-            conn,
-            client._fetch_group(  # noqa: SLF001
-                typing.cast("AsyncConnection", conn),
-                requests,
-                lease_ttl_seconds=strictest._config.lease_ttl_seconds,  # noqa: SLF001
-            ),
-        )
-
-    subscriber_by_queue = {queue: sub for sub in subscribers for queue in sub._served_queues}  # noqa: SLF001
-    rows_by_subscriber: dict[OutboxSubscriber, list[OutboxInnerMessage]] = defaultdict(list)
-    for row in rows:
-        rows_by_subscriber[subscriber_by_queue[row.queue]].append(row)
-    for sub in subscribers:
-        if not results[sub].cancelled():
-            results[sub].set_result(sub._enqueue_claimed(rows_by_subscriber[sub]))  # noqa: SLF001
