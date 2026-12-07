@@ -2337,7 +2337,7 @@ async def test_middleware_entry_failure_unwinds_entered_middleware() -> None:
 
     @broker.subscriber("orders")
     async def handle(body: str) -> None:
-        pytest.fail(f"handler ran after middleware entry failed: {body}")
+        pytest.fail(f"handler ran after middleware entry failed: {body}")  # pragma: no cover
 
     async with TestOutboxBroker(broker):
         await broker.publish("order", queue="orders", session=fake_session())
