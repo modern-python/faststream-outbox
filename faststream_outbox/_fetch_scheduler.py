@@ -2,11 +2,14 @@
 
 import asyncio
 import dataclasses
+import heapq
 import logging
 import typing
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from collections.abc import Iterable
 from contextlib import AsyncExitStack, suppress
+from functools import partial
+from itertools import count
 
 from faststream_outbox.client import OutboxClient
 from faststream_outbox.subscriber.usecase import (
@@ -26,6 +29,7 @@ if typing.TYPE_CHECKING:
 
 _MAX_CONCURRENT_CLAIMS = 8
 _MAX_SUBSCRIBERS_PER_CLAIM = 8
+_Deadline = tuple[float, int, OutboxSubscriber]
 
 
 @dataclasses.dataclass(slots=True)
@@ -36,6 +40,7 @@ class _ClaimState:
     retry_at: float = 0.0
     error_count: int = 0
     healthy_since: float = 0.0
+    deadline: _Deadline | None = None
 
 
 class FetchScheduler:
@@ -46,13 +51,17 @@ class FetchScheduler:
         self._subscribers_by_queue: dict[str, list[OutboxSubscriber]] = defaultdict(list)
         self._wake = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
-        self._group_tasks: set[asyncio.Task[None]] = set()
+        self._claims: set[asyncio.Task[typing.Any]] = set()
+        self._ready: OrderedDict[OutboxSubscriber, _ClaimState] = OrderedDict()
+        self._deadlines: list[_Deadline] = []
+        self._deadline_order = count()
         self._paused = False
 
     def start(self, subscribers: Iterable[OutboxSubscriber]) -> None:
         for subscriber in subscribers:
             self._states.setdefault(subscriber, _ClaimState())
-            subscriber._fetch_wakeup = self._wake.set  # noqa: SLF001
+            subscriber._fetch_wakeup = partial(self._request, subscriber)  # noqa: SLF001
+            self._request(subscriber)
         self._subscribers_by_queue.clear()
         for sub in self._states:
             for queue in sub._served_queues:  # noqa: SLF001
@@ -85,6 +94,8 @@ class FetchScheduler:
             subscriber._claim_result = None  # noqa: SLF001
         self._states.clear()
         self._subscribers_by_queue.clear()
+        self._ready.clear()
+        self._deadlines.clear()
 
     async def _run(self) -> None:
         clock = asyncio.get_running_loop().time
@@ -96,68 +107,95 @@ class FetchScheduler:
                     async with asyncio.timeout_at(next_poll):
                         await self._wake.wait()
         finally:
-            tasks: list[asyncio.Future[typing.Any]] = list(self._group_tasks)
-            tasks.extend(task for sub in self._states if (task := sub._claim_result) is not None)  # noqa: SLF001
-            for task in tasks:
+            # Done callbacks can remove entries while cancellation is awaited.
+            claims = tuple(self._claims)
+            for task in claims:
                 task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
+            await asyncio.gather(*claims, return_exceptions=True)
+
+    def _request(self, sub: OutboxSubscriber) -> None:
+        if not self._paused and sub._claim_result is None:  # noqa: SLF001
+            self._ready[sub] = self._states[sub]
+            self._wake.set()
+
+    def _delay(self, sub: OutboxSubscriber, state: _ClaimState, due: float) -> None:
+        if state.deadline is not None and state.deadline[0] == due:
+            return
+        entry = (due, next(self._deadline_order), sub)
+        state.deadline = entry
+        heapq.heappush(self._deadlines, entry)
+        if len(self._deadlines) > max(64, 2 * len(self._states)):
+            self._deadlines[:] = [item for item in self._deadlines if self._states[item[2]].deadline is item]
+            heapq.heapify(self._deadlines)
+
+    def _promote_due(self, now: float) -> float | None:
+        while self._deadlines:
+            entry = self._deadlines[0]
+            due, _, sub = entry
+            state = self._states[sub]
+            if state.deadline is entry:
+                if due > now:
+                    return due
+                state.deadline = None
+                self._ready[sub] = state
+            heapq.heappop(self._deadlines)
+        return None
 
     def _schedule(self, now: float) -> float | None:
-        capacity = _MAX_CONCURRENT_CLAIMS - len(self._group_tasks)
-        for sub, state in self._states.items():
-            result = sub._claim_result  # noqa: SLF001
-            if result is None:
-                continue
-            if result.done():
-                self._finish_claim(sub, state, result, now)
-            elif isinstance(result, asyncio.Task):
-                capacity -= 1
-
-        if self._paused or capacity == 0:
+        capacity = _MAX_CONCURRENT_CLAIMS - len(self._claims)
+        if self._paused or not capacity:
             return None
 
-        batches, next_poll = self._ready_batches(now)
-        for batch in batches[:capacity]:
+        self._promote_due(now)
+        for batch in self._take_batches(capacity, now):
             for sub in batch:
                 sub._notify_event.clear()  # noqa: SLF001
-                # Move scheduled subscribers behind those still waiting for a slot.
-                self._states[sub] = self._states.pop(sub)
             if len(batch) == 1:
                 sub = batch[0]
                 task = asyncio.create_task(sub._claim_once())  # noqa: SLF001
                 sub._claim_result = task  # noqa: SLF001
-                task.add_done_callback(self._claim_done)
+                self._track_claim(task, {sub: task})
             else:
                 self._start_group(batch)
-        return next_poll if len(batches) < capacity else None
 
-    def _ready_batches(self, now: float) -> tuple[list[list[OutboxSubscriber]], float | None]:
-        next_poll = None
+        if len(self._claims) == _MAX_CONCURRENT_CLAIMS:
+            return None
+        if self._ready:
+            return now
+        return self._promote_due(now)
+
+    def _take_batches(self, capacity: int, now: float) -> list[list[OutboxSubscriber]]:
         batches: list[list[OutboxSubscriber]] = []
         groups_with_room: dict[tuple[OutboxClient, float], list[OutboxSubscriber]] = {}
-        for sub, state in self._states.items():
-            if sub._claim_result is not None or not sub._can_claim or sub._free_slots < sub._refill_at:  # noqa: SLF001
+        postponed: list[tuple[OutboxSubscriber, _ClaimState]] = []
+        for _ in range(min(len(self._ready), capacity * _MAX_SUBSCRIBERS_PER_CLAIM)):
+            sub, state = self._ready.popitem(last=False)
+            if not sub._can_claim or sub._free_slots < sub._refill_at:  # noqa: SLF001
+                state.deadline = None
                 continue
             idle_until = 0.0 if sub._notify_event.is_set() else state.idle_until  # noqa: SLF001
             due = max(state.retry_at, idle_until)
             if due > now:
-                next_poll = due if next_poll is None else min(next_poll, due)
+                self._delay(sub, state, due)
                 continue
+            state.deadline = None
             key = self._group_key(sub, state)
-            if key is None:
-                batches.append([sub])
-                continue
-
-            group = groups_with_room.get(key)
-            if group is None:
-                group = []
-                groups_with_room[key] = group
+            if key is not None and (group := groups_with_room.get(key)) is not None:
+                group.append(sub)
+                if len(group) == _MAX_SUBSCRIBERS_PER_CLAIM:
+                    del groups_with_room[key]
+            elif len(batches) == capacity:
+                postponed.append((sub, state))
+            else:
+                group = [sub]
                 batches.append(group)
-            group.append(sub)
-            if len(group) == _MAX_SUBSCRIBERS_PER_CLAIM:
-                del groups_with_room[key]
+                if key is not None:
+                    groups_with_room[key] = group
 
-        return batches, next_poll
+        for sub, state in reversed(postponed):
+            self._ready[sub] = state
+            self._ready.move_to_end(sub, last=False)
+        return batches
 
     @staticmethod
     def _group_key(sub: OutboxSubscriber, state: _ClaimState) -> tuple[OutboxClient, float] | None:
@@ -174,14 +212,23 @@ class FetchScheduler:
             results[sub] = result
             sub._claim_result = result  # noqa: SLF001
         task = asyncio.create_task(_run_group_claim(results))
-        self._group_tasks.add(task)
-        task.add_done_callback(self._group_done)
+        self._track_claim(task, results)
 
-    def _group_done(self, task: asyncio.Task[None]) -> None:
-        self._group_tasks.remove(task)
-        self._wake.set()
+    def _track_claim(
+        self, task: asyncio.Task[typing.Any], results: dict[OutboxSubscriber, asyncio.Future[int]]
+    ) -> None:
+        self._claims.add(task)
+        task.add_done_callback(partial(self._claim_done, results))
 
-    def _claim_done(self, _: asyncio.Task[int]) -> None:
+    def _claim_done(self, results: dict[OutboxSubscriber, asyncio.Future[int]], task: asyncio.Task[typing.Any]) -> None:
+        self._claims.remove(task)
+        now = asyncio.get_running_loop().time()
+        for sub, result in results.items():
+            state = self._states[sub]
+            if not result.done():
+                result.cancel()
+            self._finish_claim(sub, state, result, now)
+            self._request(sub)
         self._wake.set()
 
     @staticmethod
