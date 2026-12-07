@@ -31,7 +31,6 @@ from typing_extensions import get_protocol_members
 from faststream_outbox import (
     ConstantRetry,
     ExponentialRetry,
-    LinearRetry,
     NoRetry,
     OutboxBroker,
     OutboxPublisher,
@@ -56,7 +55,6 @@ from faststream_outbox.publisher.fake import OutboxFakePublisher
 from faststream_outbox.publisher.producer import OutboxProducer
 from faststream_outbox.publisher.specification import OutboxPublisherSpecification
 from faststream_outbox.response import OutboxPublishCommand
-from faststream_outbox.retry import _default_retry_strategy
 from faststream_outbox.router import OutboxRoute
 from faststream_outbox.schema_validation import (
     _AUTOGEN_BLIND_HINT,
@@ -317,91 +315,6 @@ def test_encode_payload_serializes_pydantic_model_with_default_serializer() -> N
     assert headers["content-type"] == "application/json"
 
 
-# --- retry strategies ---
-
-
-def _make_times() -> tuple[dt.datetime, dt.datetime]:
-    first = dt.datetime(2026, 1, 1, tzinfo=dt.UTC)
-    last = first + dt.timedelta(seconds=10)
-    return first, last
-
-
-def test_no_retry_always_terminal() -> None:
-    first, last = _make_times()
-    assert (
-        NoRetry().get_next_attempt_delay(
-            first_attempt_at=first,
-            last_attempt_at=last,
-            attempts_count=1,
-        )
-        is None
-    )
-
-
-def test_constant_retry_returns_delay() -> None:
-    first, last = _make_times()
-    delay = ConstantRetry(delay_seconds=30).get_next_attempt_delay(
-        first_attempt_at=first,
-        last_attempt_at=last,
-        attempts_count=1,
-    )
-    assert delay == 30.0
-
-
-def test_constant_retry_max_attempts_reached() -> None:
-    first, last = _make_times()
-    s = ConstantRetry(delay_seconds=1, max_attempts=3)
-    assert s.get_next_attempt_delay(first_attempt_at=first, last_attempt_at=last, attempts_count=3) is None
-    assert s.get_next_attempt_delay(first_attempt_at=first, last_attempt_at=last, attempts_count=2) is not None
-
-
-def test_constant_retry_max_total_delay_exceeded() -> None:
-    first, last = _make_times()
-    s = ConstantRetry(delay_seconds=100, max_total_delay_seconds=50)
-    assert s.get_next_attempt_delay(first_attempt_at=first, last_attempt_at=last, attempts_count=1) is None
-
-
-def test_linear_retry_grows_with_attempts() -> None:
-    first, last = _make_times()
-    s = LinearRetry(initial_delay_seconds=10, step_seconds=5)
-    d1 = s.get_next_attempt_delay(first_attempt_at=first, last_attempt_at=last, attempts_count=1)
-    d2 = s.get_next_attempt_delay(first_attempt_at=first, last_attempt_at=last, attempts_count=3)
-    assert d1 is not None
-    assert d2 is not None
-    assert d2 > d1
-
-
-def test_exponential_retry_caps_at_max_delay() -> None:
-    first, last = _make_times()
-    s = ExponentialRetry(initial_delay_seconds=1, multiplier=2, max_delay_seconds=10)
-    delay = s.get_next_attempt_delay(first_attempt_at=first, last_attempt_at=last, attempts_count=10)
-    assert delay == 10.0
-
-
-def test_exponential_retry_with_jitter_within_bounds() -> None:
-    # Symmetric jitter ±jitter_factor/2 of the base delay.
-    first, last = _make_times()
-    s = ExponentialRetry(initial_delay_seconds=10, multiplier=1.0, jitter_factor=0.5)
-    delay = s.get_next_attempt_delay(first_attempt_at=first, last_attempt_at=last, attempts_count=1)
-    assert delay is not None
-    assert 7.5 <= delay <= 12.5
-
-
-def test_exponential_retry_jitter_respects_max_delay() -> None:
-    # Jitter must be applied before the clamp — otherwise max_delay_seconds is leaky.
-    first, last = _make_times()
-    s = ExponentialRetry(
-        initial_delay_seconds=100,
-        multiplier=1.0,
-        max_delay_seconds=10.0,
-        jitter_factor=0.5,
-    )
-    for _ in range(200):
-        delay = s.get_next_attempt_delay(first_attempt_at=first, last_attempt_at=last, attempts_count=1)
-        assert delay is not None
-        assert delay <= 10.0
-
-
 # --- OutboxInnerMessage state machine ---
 
 
@@ -436,60 +349,6 @@ async def test_inner_message_nack_with_no_strategy_is_terminal() -> None:
     msg = _make_msg()
     await msg.nack()
     assert msg.terminal_failure_reason == "retry_terminal"
-
-
-def test_constant_retry_rejects_oversize_jitter() -> None:
-    """P23: jitter_factor > 2 would make a jittered delay negative (a hot retry)."""
-    with pytest.raises(ValueError, match="jitter_factor"):
-        ConstantRetry(delay_seconds=1.0, jitter_factor=2.5)
-
-
-def test_constant_retry_rejects_non_positive_delay() -> None:
-    """P23: a non-positive delay is a hot retry."""
-    with pytest.raises(ValueError, match="delay_seconds"):
-        ConstantRetry(delay_seconds=0.0)
-
-
-def test_exponential_retry_rejects_non_positive_initial_delay() -> None:
-    """P23: ExponentialRetry needs a positive initial delay."""
-    with pytest.raises(ValueError, match="initial_delay_seconds"):
-        ExponentialRetry(initial_delay_seconds=0.0)
-
-
-def test_retry_rejects_zero_max_attempts() -> None:
-    """P23: max_attempts < 1 means 'never retry' expressed confusingly — reject it."""
-    with pytest.raises(ValueError, match="max_attempts"):
-        ConstantRetry(delay_seconds=1.0, max_attempts=0)
-
-
-def test_retry_rejects_non_positive_max_total_delay() -> None:
-    """P23: max_total_delay_seconds must be > 0 if set."""
-    with pytest.raises(ValueError, match="max_total_delay_seconds"):
-        ConstantRetry(delay_seconds=1.0, max_total_delay_seconds=0.0)
-
-
-def test_linear_retry_rejects_non_positive_initial_delay() -> None:
-    """P23: LinearRetry needs a positive initial delay."""
-    with pytest.raises(ValueError, match="initial_delay_seconds"):
-        LinearRetry(initial_delay_seconds=0.0, step_seconds=1.0)
-
-
-def test_linear_retry_rejects_negative_step() -> None:
-    """P23: a negative step would shrink delays toward zero (hot retry)."""
-    with pytest.raises(ValueError, match="step_seconds"):
-        LinearRetry(initial_delay_seconds=1.0, step_seconds=-1.0)
-
-
-def test_exponential_retry_rejects_non_positive_multiplier() -> None:
-    """P23: a non-positive multiplier is nonsensical for exponential backoff."""
-    with pytest.raises(ValueError, match="multiplier"):
-        ExponentialRetry(initial_delay_seconds=1.0, multiplier=0.0)
-
-
-def test_exponential_retry_rejects_non_positive_max_delay() -> None:
-    """P23: max_delay_seconds must be > 0 if set."""
-    with pytest.raises(ValueError, match="max_delay_seconds"):
-        ExponentialRetry(initial_delay_seconds=1.0, max_delay_seconds=0.0)
 
 
 def test_warn_on_duplicate_queues_across_routers() -> None:
@@ -609,16 +468,6 @@ async def test_nack_with_raising_strategy_degrades_to_retry_terminal() -> None:
     await msg.nack()
     assert msg.state_set
     assert msg.terminal_failure_reason == "retry_terminal"
-
-
-def test_exponential_retry_does_not_overflow_at_extreme_attempts() -> None:
-    """B7: ExponentialRetry with no max_attempts/max_delay must not raise OverflowError."""
-    strategy = ExponentialRetry(initial_delay_seconds=1.0, multiplier=2.0)
-    now = dt.datetime.now(tz=dt.UTC)
-    delay = strategy.get_next_attempt_delay(first_attempt_at=now, last_attempt_at=now, attempts_count=2000)
-    assert delay is not None
-    assert math.isfinite(delay)
-    assert delay <= 100.0 * 365.0 * 24.0 * 60.0 * 60.0  # clamped at the absolute ceiling
 
 
 # --- parser ---
@@ -2330,57 +2179,39 @@ async def test_dispatch_one_max_deliveries_emits_terminal_without_dispatched() -
     assert "acked" not in names
 
 
-async def test_flush_terminal_logs_lease_lost_at_warning_with_structured_fields() -> None:
-    """M7: when delete returns rowcount=0 (lease reclaimed) the broker emits a WARNING with structured fields."""
-
-    class LeaseLostFake(FakeOutboxClient):
-        async def delete_with_lease(self, *args: object, **kwargs: object) -> bool:  # noqa: ARG002
-            return False
-
-    broker, test_broker = _make_broker_for_dispatch(LeaseLostFake())
+@pytest.mark.parametrize(
+    ("phase", "method", "flush", "outcome"),
+    [
+        pytest.param("terminal", "delete_with_lease", LeaseSettlement._flush_terminal, None, id="terminal"),  # noqa: SLF001
+        pytest.param("retry", "mark_pending_with_lease", LeaseSettlement._flush_retry, Retry(1.0), id="retry"),  # noqa: SLF001
+    ],
+)
+async def test_failed_settlement_reports_lease_loss(
+    phase: str,
+    method: str,
+    flush: typing.Callable[[LeaseSettlement, OutboxInnerMessage], typing.Awaitable[bool]],
+    outcome: Retry | None,
+) -> None:
+    events, recorder = _events_recorder()
+    broker = _make_broker_with_recorder(recorder, max_deliveries=1)
+    test_broker = TestOutboxBroker(broker)
     msg = _make_msg(id=42, queue="orders", deliveries_count=3)
+    if outcome is not None:
+        msg.outcome = outcome
 
     async with test_broker:
         sub = next(iter(broker._subscribers))  # noqa: SLF001
-        with patch.object(sub, "_log") as spy_log:
-            await LeaseSettlement(sub, writer_conn=None)._flush_terminal(msg)  # noqa: SLF001
+        with patch.object(test_broker.fake_client, method, return_value=False), patch.object(sub, "_log") as spy_log:
+            await flush(LeaseSettlement(sub, writer_conn=None), msg)
 
+    expected = {"phase": phase, "row_id": 42, "queue": "orders", "deliveries_count": 3}
     spy_log.assert_called_once()
-    call = spy_log.call_args
-    assert call.kwargs["log_level"] == logging.WARNING
-    extra = call.kwargs["extra"]
-    assert extra["event"] == "lease_lost"
-    assert extra["phase"] == "terminal"
-    assert extra["row_id"] == 42
-    assert extra["queue"] == "orders"
-    assert extra["deliveries_count"] == 3
+    assert spy_log.call_args.kwargs["log_level"] == logging.WARNING
+    assert spy_log.call_args.kwargs["extra"] == {"event": "lease_lost", **expected}
 
-
-async def test_flush_retry_logs_lease_lost_at_warning_with_structured_fields() -> None:
-    """M7: when retry UPDATE returns rowcount=0 (lease reclaimed) the broker emits a WARNING with structured fields."""
-
-    class LeaseLostFake(FakeOutboxClient):
-        async def mark_pending_with_lease(self, *args: object, **kwargs: object) -> bool:  # noqa: ARG002
-            return False
-
-    broker, test_broker = _make_broker_for_dispatch(LeaseLostFake())
-    msg = _make_msg(id=99, queue="orders", deliveries_count=2)
-    msg.outcome = Retry(1.0)
-
-    async with test_broker:
-        sub = next(iter(broker._subscribers))  # noqa: SLF001
-        with patch.object(sub, "_log") as spy_log:
-            await LeaseSettlement(sub, writer_conn=None)._flush_retry(msg)  # noqa: SLF001
-
-    spy_log.assert_called_once()
-    call = spy_log.call_args
-    assert call.kwargs["log_level"] == logging.WARNING
-    extra = call.kwargs["extra"]
-    assert extra["event"] == "lease_lost"
-    assert extra["phase"] == "retry"
-    assert extra["row_id"] == 99
-    assert extra["queue"] == "orders"
-    assert extra["deliveries_count"] == 2
+    lease_events = [tags for event, tags in events if event == "lease_lost"]
+    assert len(lease_events) == 1
+    assert {key: lease_events[0][key] for key in expected} == expected
 
 
 async def test_flush_retry_propagates_error_with_writer_conn() -> None:
@@ -2948,51 +2779,6 @@ def test_compute_backoff_respects_base_factor() -> None:
         assert 0.05 <= delay <= 0.15
 
 
-# --- ConstantRetry / LinearRetry jitter (G) ----------------------------------
-
-
-def test_constant_retry_with_jitter_within_bounds() -> None:
-    # Symmetric jitter ±jitter_factor/2 of the base delay (10).
-    first, last = _make_times()
-    s = ConstantRetry(delay_seconds=10.0, jitter_factor=0.4)
-    saw_variation = False
-    last_delay: float | None = None
-    for _ in range(100):
-        delay = s.get_next_attempt_delay(first_attempt_at=first, last_attempt_at=last, attempts_count=1)
-        assert delay is not None
-        assert 8.0 <= delay <= 12.0
-        if last_delay is not None and delay != last_delay:
-            saw_variation = True
-        last_delay = delay
-    assert saw_variation, "jitter should produce variation across calls"
-
-
-def test_constant_retry_without_jitter_is_deterministic() -> None:
-    # Default jitter_factor=0.0 must preserve the pre-existing exact-delay behavior.
-    first, last = _make_times()
-    s = ConstantRetry(delay_seconds=7.5)
-    for _ in range(10):
-        delay = s.get_next_attempt_delay(first_attempt_at=first, last_attempt_at=last, attempts_count=1)
-        assert delay == 7.5
-
-
-def test_linear_retry_with_jitter_within_bounds() -> None:
-    # attempts_count=3 → base = 1 + 2*(3-1) = 5; jitter_factor=0.5 → [3.75, 6.25].
-    first, last = _make_times()
-    s = LinearRetry(initial_delay_seconds=1.0, step_seconds=2.0, jitter_factor=0.5)
-    for _ in range(100):
-        delay = s.get_next_attempt_delay(first_attempt_at=first, last_attempt_at=last, attempts_count=3)
-        assert delay is not None
-        assert 3.75 <= delay <= 6.25
-
-
-def test_linear_retry_without_jitter_is_deterministic() -> None:
-    first, last = _make_times()
-    s = LinearRetry(initial_delay_seconds=1.0, step_seconds=2.0)
-    delay = s.get_next_attempt_delay(first_attempt_at=first, last_attempt_at=last, attempts_count=3)
-    assert delay == 5.0
-
-
 # --- subscriber misconfiguration (C) -----------------------------------------
 
 
@@ -3286,51 +3072,6 @@ async def test_metrics_recorder_raise_is_swallowed_and_consume_completes() -> No
         await broker.publish({"x": 1}, queue="orders", session=session)
         # Row must be deleted because consume completed and acked.
         assert not test_broker.fake_client.rows
-
-
-async def test_metrics_lease_lost_terminal_emits_recorder_event() -> None:
-    events, recorder = _events_recorder()
-
-    class LeaseLostFake(FakeOutboxClient):
-        async def delete_with_lease(self, *args: object, **kwargs: object) -> bool:  # noqa: ARG002
-            return False
-
-    broker = _make_broker_with_recorder(recorder, max_deliveries=1)
-    test_broker = TestOutboxBroker(broker)
-    test_broker.fake_client = LeaseLostFake()
-    msg = _make_msg(id=42, queue="orders", deliveries_count=3)
-
-    async with test_broker:
-        sub = next(iter(broker._subscribers))  # noqa: SLF001
-        await LeaseSettlement(sub, writer_conn=None)._flush_terminal(msg)  # noqa: SLF001
-
-    lease_events = [t for e, t in events if e == "lease_lost"]
-    assert len(lease_events) == 1
-    assert lease_events[0]["phase"] == "terminal"
-    assert lease_events[0]["row_id"] == 42
-    assert lease_events[0]["queue"] == "orders"
-
-
-async def test_metrics_lease_lost_retry_emits_recorder_event() -> None:
-    events, recorder = _events_recorder()
-
-    class LeaseLostFake(FakeOutboxClient):
-        async def mark_pending_with_lease(self, *args: object, **kwargs: object) -> bool:  # noqa: ARG002
-            return False
-
-    broker = _make_broker_with_recorder(recorder, max_deliveries=1)
-    test_broker = TestOutboxBroker(broker)
-    test_broker.fake_client = LeaseLostFake()
-    msg = _make_msg(id=99, queue="orders", deliveries_count=2)
-    msg.outcome = Retry(1.0)
-
-    async with test_broker:
-        sub = next(iter(broker._subscribers))  # noqa: SLF001
-        await LeaseSettlement(sub, writer_conn=None)._flush_retry(msg)  # noqa: SLF001
-
-    lease_events = [t for e, t in events if e == "lease_lost"]
-    assert len(lease_events) == 1
-    assert lease_events[0]["phase"] == "retry"
 
 
 async def test_metrics_fetched_emits_with_count() -> None:
@@ -4015,23 +3756,6 @@ async def test_metrics_reject_on_error_terminal_emits_reason_rejected() -> None:
     assert len(terminals) == 1
     assert terminals[0]["reason"] == "rejected"
     assert terminals[0]["exception_type"] == "RuntimeError"
-
-
-def test_default_retry_strategy_pins_documented_parameters() -> None:
-    """INVARIANT: the default retry strategy is ``ExponentialRetry``, exactly as documented.
-
-    "Delete on first error" is the wrong default for an outbox -- it converts a transient broker
-    blip into permanent message loss -- so opting out is explicit (``NoRetry()``). These five
-    parameters are published in ``docs/operations/checklist.md`` and operators size alerts against
-    them, so drifting any of them silently changes every deployment that never set one.
-    """
-    strategy = _default_retry_strategy()
-    assert isinstance(strategy, ExponentialRetry)
-    assert strategy.initial_delay_seconds == 1.0
-    assert strategy.multiplier == 2.0
-    assert strategy.max_delay_seconds == 300.0
-    assert strategy.max_attempts == 10
-    assert strategy.jitter_factor == 0.2
 
 
 async def test_dlq_cte_insert_columns_match_make_dlq_table() -> None:

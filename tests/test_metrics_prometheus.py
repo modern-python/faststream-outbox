@@ -226,7 +226,8 @@ def test_prometheus_drain_timeout_increments() -> None:
     assert _sample(reg, "faststream_outbox_drain_timeout_total", _base_labels()) == 1.0
 
 
-def test_prometheus_dlq_written_records_reason_label() -> None:
+@pytest.mark.parametrize("reason", ["max_deliveries", "retry_terminal", "rejected"])
+def test_prometheus_dlq_written_records_reason_label(reason: str) -> None:
     reg, rec = _make_recorder()
     rec(
         "dlq_written",
@@ -234,19 +235,11 @@ def test_prometheus_dlq_written_records_reason_label() -> None:
             "queue": "q",
             "subscriber": "h",
             "deliveries_count": 3,
-            "failure_reason": "retry_terminal",
+            "failure_reason": reason,
             "exception_type": "RuntimeError",
         },
     )
-    assert _sample(reg, "faststream_outbox_dlq_written_total", {**_base_labels(), "reason": "retry_terminal"}) == 1.0
-
-
-def test_prometheus_dlq_written_supports_all_failure_reasons() -> None:
-    reg, rec = _make_recorder()
-    for reason in ("max_deliveries", "retry_terminal", "rejected"):
-        rec("dlq_written", {"queue": "q", "subscriber": "h", "failure_reason": reason})
-    for reason in ("max_deliveries", "retry_terminal", "rejected"):
-        assert _sample(reg, "faststream_outbox_dlq_written_total", {**_base_labels(), "reason": reason}) == 1.0
+    assert _sample(reg, "faststream_outbox_dlq_written_total", {**_base_labels(), "reason": reason}) == 1.0
 
 
 def test_prometheus_app_name_label_is_applied() -> None:
