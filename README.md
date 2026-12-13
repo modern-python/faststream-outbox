@@ -22,6 +22,10 @@
 
 A producer writes a domain entity and an outbox row in the *same* SQLAlchemy transaction by calling `broker.publish(body, queue=..., session=session)`. A separate subscriber polls the table and relays each row to a real message bus (Kafka, RabbitMQ, NATS, Redis…) with a single decorator, or processes the rows in place if you don't have a downstream broker.
 
+<p align="center">
+  <img src="docs/assets/faststream-outbox-sticker.png" alt="faststream-outbox sticker" width="240">
+</p>
+
 ## Quickstart: outbox relay to Kafka
 
 Write the outbox row in your domain transaction; relay rows to Kafka with a stacked decorator.
