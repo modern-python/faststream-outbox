@@ -18,9 +18,8 @@ the foreign broker directly. See
 When a request must (a) update your database and (b) emit an event onto a
 message bus, the naive shape (DB commit, then bus publish) leaks events on
 crashes between the two steps. The outbox pattern fixes this by writing the
-event as a row in the same transaction as the domain update; a separate
-worker reads the row and publishes to the bus. The row is the durability
-boundary, and the relay carries an at-least-once guarantee end to end.
+event as a row in the same transaction as the domain update. A separate
+worker reads committed rows and publishes to the bus.
 
 ## Minimal relay
 
@@ -110,14 +109,17 @@ app = FastStream(broker_outbox, on_startup=[broker_kafka.connect])
 
 ## At-least-once contract
 
-If the foreign publish raises (Kafka down, partition unavailable, etc.),
-the exception propagates through FastStream's `AcknowledgementMiddleware`,
-the outbox row is nacked, and the configured `retry_strategy` reschedules
-it. The next dispatch re-runs the handler and re-attempts the foreign
-publish. The net effect is at-least-once delivery to the foreign broker.
+If the foreign publish raises, FastStream's `AcknowledgementMiddleware`
+nacks the outbox row. The configured `retry_strategy` decides whether to
+reschedule it. Each retry runs the handler and attempts the publish again.
 
-Downstream consumers should handle duplicates idempotently, the same way
-they would behind any at-least-once bus.
+Use a publisher that reports success after the destination broker accepts
+the message. If the publish succeeds and the worker loses its lease before
+settlement, another attempt can publish the same message. Downstream
+consumers should handle duplicates idempotently.
+
+Retry exhaustion and delivery limits can end processing before the foreign
+broker accepts the message. See [At-least-once delivery](../introduction/how-it-works.md#at-least-once-delivery).
 
 ## Header propagation
 
