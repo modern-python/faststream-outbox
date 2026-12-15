@@ -155,13 +155,20 @@ on the `event` field without parsing the message.
 
 ## At-least-once delivery
 
-The row is removed from the table only after the handler completes
-successfully. If the worker dies mid-handler, the lease expires and another
-worker re-claims the row. The same applies if the handler ran but the
-worker crashed before the terminal `DELETE` landed.
+An outbox row becomes eligible for delivery after its transaction commits
+and any scheduled time arrives. If a worker dies before settlement commits,
+the row can be claimed again when its lease expires. The handler may already
+have completed its side effects, so make those effects idempotent. If the
+delete committed and the worker lost the response, the row is already gone.
 
-The trade-off is that handlers must be idempotent. A handler that succeeded
-but whose `DELETE` failed to land will be retried.
+Retry and delivery limits can end processing. When retries run out, the broker
+deletes the row or moves it to the dead-letter queue if one is configured.
+`max_deliveries` counts claims, including claims interrupted before the handler
+runs. Leave it unset for unlimited claims.
+
+Recovery after PostgreSQL failover also depends on the promoted server having
+the committed outbox row. Asynchronous replication can lose recent commits
+during promotion.
 
 ## Opt-in DLQ on terminal failure
 
@@ -200,7 +207,7 @@ you add).
 
 ## Failure modes
 
-- Handlers must be idempotent. A crash between the handler's side effect and the broker's `DELETE` re-delivers the message; see [At-least-once delivery](#at-least-once-delivery) above.
+- Handlers must be idempotent. A crash after a side effect can cause redelivery. See [At-least-once delivery](#at-least-once-delivery).
 - Ordering is best-effort only. `FOR UPDATE SKIP LOCKED` does not preserve strict order under concurrent workers. If you need strict per-aggregate ordering, route to a single subscriber and run a single worker.
 - The DLQ is opt-in. Without `dlq_table=`, terminal failures `DELETE` the row.
 

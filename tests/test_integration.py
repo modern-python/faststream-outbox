@@ -3591,17 +3591,31 @@ async def test_workers_share_one_terminal_delete(pg_engine: AsyncEngine, outbox_
     assert await _row_count(pg_engine, outbox_table) == 0
 
 
-@pytest.mark.parametrize("stop_during_delete", [False, True], ids=["query-timeout", "shutdown-cancellation"])
-async def test_shared_delete_failure_leaves_rows_reclaimable(
-    pg_engine: AsyncEngine, outbox_table: Table, stop_during_delete: bool
+@pytest.mark.parametrize(
+    ("stop_during_delete", "commit_before_timeout"),
+    [
+        pytest.param(False, False, id="query-timeout"),
+        pytest.param(True, False, id="shutdown-cancellation"),
+        pytest.param(False, True, id="committed-delete-result-lost"),
+    ],
+)
+async def test_interrupted_shared_delete_recovers_according_to_commit_outcome(
+    pg_engine: AsyncEngine, outbox_table: Table, stop_during_delete: bool, commit_before_timeout: bool
 ) -> None:
     delete_started = asyncio.Event()
     stalled = asyncio.Event()
     events: list[str] = []
+    handled: list[int] = []
+    published: dict[int, int] = {}
+    committed: list[int] = []
     original = OutboxClient.delete_batch_with_lease
 
     async def delete(client, conn, pairs):
         if not delete_started.is_set():
+            if commit_before_timeout:
+                deleted = await original(client, conn, pairs)
+                assert len(deleted) == 2
+                committed.extend(published[row_id] for row_id, _ in deleted)
             delete_started.set()
             await stalled.wait()
         return await original(client, conn, pairs)
@@ -3622,10 +3636,14 @@ async def test_shared_delete_failure_leaves_rows_reclaimable(
         lease_ttl_seconds=0.6,
         query_timeout_seconds=0.3,
     )
-    async def handle(body: int) -> None: ...
+    async def handle(body: int) -> None:
+        handled.append(body)
 
     async with sessions() as session, session.begin():
-        await broker.publish_batch(*range(8), queue="orders", session=session)
+        for body in range(8):
+            row_id = await broker.publish(body, queue="orders", session=session)
+            assert row_id is not None
+            published[row_id] = body
 
     with mock.patch.object(OutboxClient, "delete_batch_with_lease", delete):
         async with asyncio.timeout(10), broker:
@@ -3635,7 +3653,7 @@ async def test_shared_delete_failure_leaves_rows_reclaimable(
                 await _wait_until(lambda: events.count("dispatched") >= 6)
             else:
                 await _wait_until(lambda: events.count("dispatch_abandoned") == 2)
-                await _wait_until(lambda: events.count("acked") == 8)
+                await _wait_until(lambda: events.count("acked") == (6 if commit_before_timeout else 8))
 
     if stop_during_delete:
         assert "drain_timeout" in events
@@ -3645,6 +3663,10 @@ async def test_shared_delete_failure_leaves_rows_reclaimable(
         async with broker:
             await _wait_until(lambda: events.count("acked") == 8)
 
+    if commit_before_timeout:
+        assert set(handled) == set(range(8))
+        assert all(handled.count(body) == 1 for body in committed)
+        assert events.count("acked") == 6
     assert await _row_count(pg_engine, outbox_table) == 0
 
 
