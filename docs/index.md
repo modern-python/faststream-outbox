@@ -73,8 +73,6 @@ one-line summary.
   build a working publisher / subscriber from scratch.
 - [Tutorial: Add a Kafka relay](tutorials/add-kafka-relay.md): extend
   the first app to forward outbox rows to Kafka.
-- [Transactional messaging with an inbox](tutorials/transactional-messaging.md):
-  use sqlalchemy-inbox to prevent duplicate database effects.
 
 ### Concepts
 
