@@ -91,9 +91,7 @@ The example uses [faststream-outbox](../index.md) to store the event in PostgreS
 ```python
 async def place_order(event: dict) -> None:
     async with sessions() as session, session.begin():
-        await session.execute(
-            insert(orders).values(id=event["order_id"], quantity=event["quantity"])
-        )
+        await session.execute(insert(orders).values(id=event["order_id"], quantity=event["quantity"]))
         await broker.publish(event, queue="orders", session=session)
 ```
 
