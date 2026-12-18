@@ -35,3 +35,46 @@
 .mp-hero .mp-logo--dark { display: none; }
 [data-md-color-scheme="slate"] .mp-hero .mp-logo--light { display: none; }
 [data-md-color-scheme="slate"] .mp-hero .mp-logo--dark  { display: inline; }
+
+.mp-message-flow {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, .8fr) auto minmax(0, 1fr);
+  align-items: stretch;
+  gap: .45rem;
+  margin: 1.5rem 0;
+}
+.mp-flow-node {
+  padding: .8rem;
+  border: 1px solid var(--md-default-fg-color--lightest);
+  border-top: 3px solid var(--md-primary-fg-color);
+  border-radius: .35rem;
+  background: var(--md-code-bg-color);
+}
+.mp-flow-node strong {
+  font-size: .75rem;
+  line-height: 1.3;
+}
+.mp-flow-node p {
+  margin: .35rem 0 0;
+  font-size: .7rem;
+  line-height: 1.45;
+}
+.mp-flow-node em {
+  color: var(--md-default-fg-color--light);
+  font-size: .65rem;
+}
+.mp-flow-arrow {
+  align-self: center;
+  color: var(--md-default-fg-color--light);
+  font-size: 1.1rem;
+}
+@media (max-width: 700px) {
+  .mp-message-flow {
+    grid-template-columns: 1fr;
+    gap: .25rem;
+  }
+  .mp-flow-arrow {
+    justify-self: center;
+    transform: rotate(90deg);
+  }
+}
