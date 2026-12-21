@@ -37,7 +37,10 @@ async def test_naked_decorator_chain_relays_plain_return_to_kafka() -> None:
     # TestKafkaBroker first, TestOutboxBroker second: the foreign broker's mock producer
     # must be wired before our subscriber starts, because the outbox's start() probes
     # foreign producers and warns about any whose broker isn't started yet.
-    async with TestKafkaBroker(broker_kafka), TestOutboxBroker(broker_outbox, run_loops=False) as outbox:
+    async with (
+        TestKafkaBroker(broker_kafka, connect_only=False),
+        TestOutboxBroker(broker_outbox, run_loops=False) as outbox,
+    ):
         await outbox.publish({"hello": "world"}, queue="relay_queue", session=fake_session())
         publisher_kafka.mock.assert_called_once_with({"hello": "world"})
 
@@ -62,7 +65,10 @@ async def test_relay_via_kafka_router_publisher() -> None:
 
     broker_kafka.include_router(kafka_router)
 
-    async with TestKafkaBroker(broker_kafka), TestOutboxBroker(broker_outbox, run_loops=False) as outbox:
+    async with (
+        TestKafkaBroker(broker_kafka, connect_only=False),
+        TestOutboxBroker(broker_outbox, run_loops=False) as outbox,
+    ):
         await outbox.publish({"router": True}, queue="relay_queue", session=fake_session())
         publisher_kafka.mock.assert_called_once_with({"router": True})
 
@@ -87,7 +93,10 @@ async def test_relay_via_outbox_router_subscriber() -> None:
 
     broker_outbox.include_router(outbox_router)
 
-    async with TestKafkaBroker(broker_kafka), TestOutboxBroker(broker_outbox, run_loops=False) as outbox:
+    async with (
+        TestKafkaBroker(broker_kafka, connect_only=False),
+        TestOutboxBroker(broker_outbox, run_loops=False) as outbox,
+    ):
         await outbox.publish({"outbox_router": True}, queue="relay_queue", session=fake_session())
         publisher_kafka.mock.assert_called_once_with({"outbox_router": True})
 
@@ -115,7 +124,10 @@ async def test_propagate_inbound_headers_true_forwards_outbox_headers_to_kafka()
         captured.append(dict(cmd.headers))
         return await original_publish(cmd, **kwargs)
 
-    async with TestKafkaBroker(broker_kafka), TestOutboxBroker(broker_outbox, run_loops=False) as outbox:
+    async with (
+        TestKafkaBroker(broker_kafka, connect_only=False),
+        TestOutboxBroker(broker_outbox, run_loops=False) as outbox,
+    ):
         with mock.patch.object(publisher_kafka, "_publish", side_effect=capture_publish):
             await outbox.publish(
                 {"hi": 1},
@@ -152,7 +164,10 @@ async def test_propagate_inbound_headers_false_drops_inbound_headers() -> None:
         captured.append(dict(cmd.headers))
         return await original_publish(cmd, **kwargs)
 
-    async with TestKafkaBroker(broker_kafka), TestOutboxBroker(broker_outbox, run_loops=False) as outbox:
+    async with (
+        TestKafkaBroker(broker_kafka, connect_only=False),
+        TestOutboxBroker(broker_outbox, run_loops=False) as outbox,
+    ):
         with mock.patch.object(publisher_kafka, "_publish", side_effect=capture_publish):
             await outbox.publish(
                 {"hi": 1},
@@ -189,7 +204,10 @@ async def test_propagate_inbound_headers_true_does_not_override_explicit_respons
         captured.append(dict(cmd.headers))
         return await original_publish(cmd, **kwargs)
 
-    async with TestKafkaBroker(broker_kafka), TestOutboxBroker(broker_outbox, run_loops=False) as outbox:
+    async with (
+        TestKafkaBroker(broker_kafka, connect_only=False),
+        TestOutboxBroker(broker_outbox, run_loops=False) as outbox,
+    ):
         with mock.patch.object(publisher_kafka, "_publish", side_effect=capture_publish):
             await outbox.publish(
                 {"hi": 1},
@@ -222,7 +240,10 @@ async def test_outbox_response_with_foreign_publisher_raises() -> None:
     async def relay(body: dict[str, Any]) -> OutboxResponse:
         return OutboxResponse(body=body, queue="next_queue", session=mock.AsyncMock(spec=AsyncSession))
 
-    async with TestKafkaBroker(broker_kafka), TestOutboxBroker(broker_outbox, run_loops=False) as outbox:
+    async with (
+        TestKafkaBroker(broker_kafka, connect_only=False),
+        TestOutboxBroker(broker_outbox, run_loops=False) as outbox,
+    ):
         with pytest.raises(RuntimeError, match="OutboxResponse"):
             await outbox.publish({"x": 1}, queue="relay_queue", session=fake_session())
 
@@ -245,8 +266,8 @@ async def test_outbox_response_with_foreign_publisher_fires_guard_before_side_ef
     async def relay(body: dict[str, Any]) -> OutboxResponse:
         return OutboxResponse(body=body, queue="next_queue", session=mock.AsyncMock(spec=AsyncSession))
 
-    test_outbox = TestOutboxBroker(broker_outbox, run_loops=False)
-    async with TestKafkaBroker(broker_kafka), test_outbox as outbox:
+    test_outbox = TestOutboxBroker(broker_outbox, run_loops=False, connect_only=False)
+    async with TestKafkaBroker(broker_kafka, connect_only=False), test_outbox as outbox:
         with pytest.raises(RuntimeError, match="OutboxResponse"):
             await outbox.publish({"x": 1}, queue="relay_queue", session=fake_session())
         # Guard fired before the chain → the foreign Kafka publish never happened…
@@ -272,8 +293,8 @@ async def test_outbox_response_with_foreign_publisher_writes_the_recorded_retry(
     async def relay(body: dict[str, Any]) -> OutboxResponse:
         return OutboxResponse(body=body, queue="next_queue", session=mock.AsyncMock(spec=AsyncSession))
 
-    test_outbox = TestOutboxBroker(broker_outbox, run_loops=False)
-    async with TestKafkaBroker(broker_kafka), test_outbox as outbox:
+    test_outbox = TestOutboxBroker(broker_outbox, run_loops=False, connect_only=False)
+    async with TestKafkaBroker(broker_kafka, connect_only=False), test_outbox as outbox:
         with pytest.raises(RuntimeError, match="OutboxResponse"):
             await outbox.publish({"x": 1}, queue="relay_queue", session=fake_session())
         rows = [(r.queue, r.attempts_count, r.acquired_token) for r in test_outbox.fake_client.rows]
@@ -326,7 +347,7 @@ async def test_started_foreign_broker_does_not_warn_on_start(caplog: pytest.LogC
     with caplog.at_level(logging.WARNING, logger="faststream_outbox"):
         # TestKafkaBroker wires the foreign producer before the outbox starts, so the
         # start()-time probe sees it as started and stays silent.
-        async with TestKafkaBroker(broker_kafka), TestOutboxBroker(broker_outbox, run_loops=False):
+        async with TestKafkaBroker(broker_kafka, connect_only=False), TestOutboxBroker(broker_outbox, run_loops=False):
             pass
 
     foreign = [r.getMessage() for r in caplog.records if "has not been started" in r.getMessage()]

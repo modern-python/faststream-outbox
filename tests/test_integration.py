@@ -1752,7 +1752,11 @@ async def test_incompatible_subscribers_claim_independently(pg_engine, outbox_ta
             completed.set()
 
     broker.subscriber("orders")(handle)
-    broker.subscriber(queues, lease_ttl_seconds=lease_ttl)(handle)
+    if "orders" in queues:
+        with pytest.warns(UserWarning, match="Duplicate subscriber registered"):
+            broker.subscriber(queues, lease_ttl_seconds=lease_ttl)(handle)
+    else:
+        broker.subscriber(queues, lease_ttl_seconds=lease_ttl)(handle)
 
     async with pg_engine.begin() as conn:
         for queue in ("orders", "audit"):
@@ -2765,7 +2769,7 @@ async def test_relay_at_least_once_under_foreign_publish_failure(
     session_factory = async_sessionmaker(pg_engine, expire_on_commit=False)
 
     with mock.patch.object(publisher_kafka, "_publish", side_effect=flaky_publish):
-        async with TestKafkaBroker(broker_kafka), broker_outbox:
+        async with TestKafkaBroker(broker_kafka, connect_only=False), broker_outbox:
             async with session_factory() as session, session.begin():
                 await broker_outbox.publish(
                     {"body": "first"},
@@ -2887,7 +2891,7 @@ async def test_relay_dual_fire_guard_through_worker_loop_leaves_row_and_logs(
     errors: list[str] = []
     session_factory = async_sessionmaker(pg_engine, expire_on_commit=False)
     # TestKafkaBroker first so the foreign producer is wired before the outbox start() probe.
-    async with TestKafkaBroker(broker_kafka), broker_outbox:
+    async with TestKafkaBroker(broker_kafka, connect_only=False), broker_outbox:
         sub = next(iter(broker_outbox._subscribers))  # noqa: SLF001
         original_log = sub._log  # noqa: SLF001
 
