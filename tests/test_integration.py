@@ -1068,7 +1068,7 @@ async def test_publish_rejects_activate_in_and_at_together(pg_engine, outbox_tab
 
 
 async def test_publish_with_timer_id_dedups(pg_engine, outbox_table) -> None:
-    """Re-publishing the same (queue, timer_id) is a no-op — handler invoked exactly once."""
+    """Re-publishing a live (queue, timer_id) is a no-op."""
     received: list[dict] = []
     broker = OutboxBroker(pg_engine, outbox_table=outbox_table)
 
@@ -1077,21 +1077,21 @@ async def test_publish_with_timer_id_dedups(pg_engine, outbox_table) -> None:
         received.append(body)
 
     session_factory = async_sessionmaker(pg_engine, expire_on_commit=False)
+    async with session_factory() as session, session.begin():
+        first_id = await broker.publish(
+            {"v": 1},
+            queue="orders",
+            session=session,
+            timer_id="email-1",
+        )
+    async with session_factory() as session, session.begin():
+        second_id = await broker.publish(
+            {"v": 2},
+            queue="orders",
+            session=session,
+            timer_id="email-1",
+        )
     async with broker:
-        async with session_factory() as session, session.begin():
-            first_id = await broker.publish(
-                {"v": 1},
-                queue="orders",
-                session=session,
-                timer_id="email-1",
-            )
-        async with session_factory() as session, session.begin():
-            second_id = await broker.publish(
-                {"v": 2},
-                queue="orders",
-                session=session,
-                timer_id="email-1",
-            )
         await _wait_until(lambda: received, timeout=3.0)
 
     assert first_id is not None
